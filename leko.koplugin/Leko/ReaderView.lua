@@ -1624,9 +1624,6 @@ function ReaderView:_presentParaComments(paragraph_index, payload, ctx)
                 pics = pics,
                 reply_count = tonumber(item.reply_count) or #(item.replies or {}),
                 replies = type(item.replies) == "table" and item.replies or {},
-                replies_has_more = item.replies_has_more == true,
-                -- 书山 v6 的回复已内联在条目里：展开时零请求，直接本地返回。
-                replies_inline = true,
             }
         end
     end
@@ -1674,21 +1671,53 @@ function ReaderView:_presentParaComments(paragraph_index, payload, ctx)
         end
     end
 
-    -- 二级回复回调：书山 v6 回复已内联，展开时直接本地返回，零网络请求。
-    -- 必须走 nextTick —— 这个回调在 widget 的触摸事件栈里执行，同步重建弹窗
-    -- 会和 UIManager 的事件分发互相踩。
+    -- 二级回复回调：走子进程拉 /api/comment/replies。
+    -- v6 主接口只内联前几条回复（reply_count 是总数），展开时把缺的补齐。
+    -- cursor 为 nil 表示「首次展开拉第一页」，之后用服务端 next 续拉。
     local on_replies = function(item, cursor, done)
-        local result = {
-            replies = item.replies_inline and item.replies or {},
-            total = tonumber(item.reply_count) or #(item.replies or {}),
-            has_more = item.replies_has_more == true,
-            cursor = nil,
-        }
-        local function emit()
-            if done then pcall(done, true, result) end
+        local function fail(err)
+            local function emit() if done then pcall(done, false, nil, err) end end
+            if type(UIManager.nextTick) == "function" then UIManager:nextTick(emit)
+            else UIManager:scheduleIn(0, emit) end
         end
-        if type(UIManager.nextTick) == "function" then UIManager:nextTick(emit)
-        else UIManager:scheduleIn(0, emit) end
+        if not self.book or not ctx.source then
+            fail("没有找到可用的书源")
+            return
+        end
+        local pid = paragraph_index - 1
+        local worker, start_err = AsyncParaReview:start("replies", {
+            book = self.book,
+            source = ctx.source,
+            chapter_index = ctx.chapter_index,
+            comment_id = item.comment_id,
+            cursor = cursor,
+            count = 20,
+            pid = pid,
+            paragraphs = ctx.model and ctx.model.paragraphs,
+            -- 内联已经能看，续拉只是补缺：短超时，失败就退回内联，
+            -- 别让读者为几条补充回复干等 75 秒。
+            timeout_seconds = 12,
+            queue_timeout = 4,
+        }, function(ok, payload, err)
+            if not ok or type(payload) ~= "table" then
+                fail(err or "二级回复获取失败")
+                return
+            end
+            local result = {
+                replies = payload.replies or {},
+                total = tonumber(payload.total) or tonumber(item.reply_count) or #(payload.replies or {}),
+                has_more = payload.has_more == true,
+                cursor = payload.cursor,
+            }
+            if type(UIManager.nextTick) == "function" then
+                UIManager:nextTick(function() if done then pcall(done, true, result) end end)
+            else
+                if done then pcall(done, true, result) end
+            end
+        end)
+        -- start 返回 nil 时回调不会被调用（例如任务类型被拒），不在这里收尾
+        -- 会让弹窗永远停在「正在加载」。失败统一走 fail，退回内联回复。
+        if not worker then fail(start_err or "无法启动回复请求") end
     end
 
     -- 左右滑切段评（1:1 fanqie main.lua:879 navigate_para）：在本章「有段评的

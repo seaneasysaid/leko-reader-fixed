@@ -107,7 +107,9 @@ ParaComments.FIRST_OPEN_PAGES = 2
 --    全是 replies={} 空数组（点开只显示「还有 N 条」没内容）。必须重拉。
 -- 9：正文清掉服务端自带的 `[图片]` 字面占位符（与真图重复）；二级回复图片
 --    改从 segments(type=image) 取（旧缓存里二级 pics 为空只有 [图片] 文字）。
-local COMMENTS_CACHE_VERSION = 9
+-- 10：不支持回复分页的平台（QQ 等）把 reply_count 压到内联条数，修「展开 5 条
+--    点开只有 1 条」。旧缓存里存着虚高总数，必须重拉。
+local COMMENTS_CACHE_VERSION = 10
 -- 段评是阅读路径上的附加请求，宁可失败也不要长时间卡住翻页。
 ParaComments.TIMEOUT = 15
 ParaComments.CACHE_KIND = "para_review"
@@ -149,6 +151,10 @@ local PLATFORMS = {
         match = "番茄",
         book_field = "bookid", chapter_field = "itemid",
         pid_base = 0,
+        -- 2026-11-29 实测 /api/comment/replies：番茄 code=0 真支持分页，
+        -- 其余平台不支持（QQ 明确回「该源站暂不支持回复分页」、七猫回数据不存在）。
+        -- 只有支持的平台才发续拉请求，避免白等 + 显示虚高的总数。
+        replies_paging = true,
     },
     {
         code = "qq", label = "QQ阅读", source_name = "QQ阅读",
@@ -852,7 +858,7 @@ v6 /api/comment 的统一评论解析。
 segments 是 [{type="text"|"emoji"|"image", text/url/label...}]，纯文字阅读器
 只用 content 串即可（含 [表情] 之类的 token，由 Leko/Emoticon 解码）。
 ]]--
-local function parseV6Comments(payload)
+local function parseV6Comments(payload, platform)
     local list = {}
     local quote_text = ""
     local data = payload and type(payload.data) == "table" and payload.data or nil
@@ -890,6 +896,13 @@ local function parseV6Comments(payload)
                 local reply_count = tonumber(item.replies)
                     or tonumber(item.reply_count) or tonumber(item.replies_count)
                     or #replies
+                -- 不支持回复分页的平台（QQ / 七猫 / 书旗 / 半夏）：服务端总数
+                -- 常大于内联条数，但拿不到剩下的。显示改成真实条数，别让
+                -- 「展开 5 条」点开只有 1 条；支持分页的番茄保持原样，
+                -- 展开后再由 fetchReplies 补齐。
+                if not (platform and platform.replies_paging) and reply_count > #replies then
+                    reply_count = #replies
+                end
                 list[#list + 1] = {
                     id = item.id,
                     name = name ~= "" and name or "匿名",
@@ -900,10 +913,9 @@ local function parseV6Comments(payload)
                     pics = pics,
                     replies = replies,
                     reply_count = reply_count,
-                    -- fanqie 书山源只显示内联首屏、不做二级续拉（main.lua:1045
-                    -- 写死 has_more=false），这里同口径，避免「还有 N 条」空壳。
-                    replies_has_more = false,
-                    replies_next = nil,
+                    -- 主接口只内联前几条；缺的部分由展开时的 /api/comment/replies
+                    -- 续拉补齐（见 fetchReplies / ReaderView.on_replies），不在这里
+                    -- 写死 has_more=false，否则展开按钮拿不到「还有 N 条」的信号。
                 }
             end
             -- 原文挂在**条目**上（实测 v6：item.quote / item.para_text），
@@ -1072,7 +1084,7 @@ local function fetchCommentPage(platform, book_id, chapter_id, pid, start, sourc
         reportFailure("comments request failed", err)
         return nil, nil, nil, nil, err
     end
-    local list, para_text = parseV6Comments(payload)
+    local list, para_text = parseV6Comments(payload, platform)
     local data = payload.data or {}
     local next_cursor = tonumber(data.next)
     if not next_cursor or next_cursor < 0 then
@@ -1090,6 +1102,73 @@ local function fetchCommentPage(platform, book_id, chapter_id, pid, start, sourc
         has_more = false
     end
     return list, para_text, next_cursor, has_more, nil
+end
+
+--[[--
+取某条评论的二级回复（书山 `/api/comment/replies`）。
+
+为什么需要：`/api/comment` 主接口的 `replies` 是**回复总数**，但内联的
+`reply_list` 只带**前几条**（实测 QQ 上 10 条总数只带 1 条、9 条只带 3 条）。
+原来把 `replies_has_more` 写死 false、展开只读内联，于是「展开 10 条」点开
+只有 1 条。这里按网页端同款端点续拉，把缺的补齐。
+
+参数契约（取自网页端 buildRepliesUrl）：
+  source / book_id / item_id / comment_id / count / cursor / para / session
+返回 `replies, total, has_more, cursor, err`；replies 已归一化（同 normalizeReplies）。
+]]--
+function ParaComments.fetchReplies(book, chapter_index, source, comment_id, options)
+    options = options or {}
+    if not book or not source then return nil, nil, false, nil, "缺少书籍或书源" end
+    if comment_id == nil or tostring(comment_id) == "" then
+        return nil, nil, false, nil, "缺少段评 ID"
+    end
+    local chapter = book.chapters and book.chapters[chapter_index]
+    if not chapter then return nil, nil, false, nil, "章节不存在" end
+    local platform, book_id, chapter_id = ParaComments.platform(chapter)
+    if not platform then return nil, nil, false, nil, "该章节所在平台没有段评" end
+    -- 服务端只对部分源站开放回复分页（实测番茄 code=0，QQ 回 40001
+    -- 「该源站暂不支持回复分页」）。不支持的直接返回，别白发一次注定失败的请求。
+    if not platform.replies_paging then
+        return nil, nil, false, nil, "该源站不支持回复分页"
+    end
+    local source_name = platform.source_name or source or "番茄小说"
+    local query = "/api/comment/replies?source=" .. percent_encode(source_name)
+        .. "&book_id=" .. percent_encode(book_id)
+        .. "&item_id=" .. percent_encode(chapter_id)
+        .. "&comment_id=" .. percent_encode(tostring(comment_id))
+        .. "&count=" .. intText(math.max(1, math.min(tonumber(options.count) or 20, 50)))
+    local cursor = options.cursor
+    if cursor ~= nil and tostring(cursor) ~= "" then
+        -- 与段评正文同口径：游标可能是毫秒时间戳（1.7e12），tostring 会写成
+        -- 科学计数法；intText 走 "%.0f" 保证是纯十进制整数串。
+        query = query .. "&cursor=" .. percent_encode(intText(cursor))
+    end
+    -- 七猫按段落指纹定位；番茄 / QQ 的 pid 是段号（QQ 的 1 基由 toBackendPid 换算）。
+    if options.pid ~= nil then
+        local para_value
+        if platform.para_mode == "fingerprint" then
+            local body = type(options.paragraphs) == "table"
+                and options.paragraphs[(tonumber(options.pid) or 0) + 1] or nil
+            para_value = body and ParaComments.qmFingerprint(body) or ""
+        else
+            para_value = toBackendPid(platform, options.pid)
+        end
+        if para_value ~= "" then query = query .. "&para=" .. percent_encode(para_value) end
+    end
+    local validate = function(value)
+        local data = value and value.data
+        return type(data) == "table" and type(data.items) == "table"
+    end
+    local payload, err = requestJson(source, query, validate)
+    if not payload then return nil, nil, false, nil, tostring(err or "回复请求失败") end
+    local data = payload.data or {}
+    local replies = normalizeReplies(data.items)
+    local total = tonumber(data.total) or #replies
+    local has_more = data.has_more == true
+    local next_cursor = data.next
+    if type(next_cursor) == "table" then next_cursor = nil end  -- 对象是噪声，忽略
+    if has_more and (next_cursor == nil or tostring(next_cursor) == "") then has_more = false end
+    return replies, total, has_more, next_cursor, nil
 end
 
 --[[--

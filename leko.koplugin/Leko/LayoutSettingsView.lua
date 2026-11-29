@@ -187,12 +187,14 @@ function LayoutSettingsView:new(opts)
         local name = FontSelectionView:getDisplayName(style)
         if name == FontSelectionView.SYSTEM_DISPLAY_NAME then name = "系统字体" end
         -- pill 只有半行宽：按字符截断（按字节切会把汉字切成残缺 UTF-8，
-        -- 渲染成◇问号）。前缀「字体：」占 3 个字符，名字留 7 个。
-        return "字体：" .. Util.truncateUtf8(name, 7, "…")
+        -- 渲染成◇问号）。半行宽约 500px、字号 17，能放约 15 个汉字；
+        -- 前缀「字体：」+ 尾部「 ›」共占 5 个，名字留 12 个。
+        return "字体：" .. Util.truncateUtf8(name, 12, "…") .. " ›"
     end
     body[#body + 1] = pillPair(
         fontPillText(), function() close(function() if opts.onFont then opts.onFont() end end) end,
-        "阅读状态栏", function() close(function() if opts.onStatus then opts.onStatus() end end) end)
+        -- 「›」= 还能进去一层的指示；两个入口统一，读者不用猜哪个可点。
+        "阅读状态栏 ›", function() close(function() if opts.onStatus then opts.onStatus() end end) end)
     body[#body + 1] = VerticalSpan:new{ width = W.px(6) }
     -- 默认排版快照只含排版页能改的项（六滑块 + 首行缩进 + 字体），
     -- 不碰夜间模式/段评/状态栏这些设备控制项。

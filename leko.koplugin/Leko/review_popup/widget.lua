@@ -475,16 +475,24 @@ function ThoughtPopupWidget:_handleReplyAction(piece)
             self:_refreshAfterReplyChange()
             return true
         end
-        if type(item.replies) == "table" and #item.replies > 0 then
+        -- 有内联回复就先展开显示，别让读者等网络。但若服务端总数 > 内联条数
+        -- （v6 的 reply_list 只带前几条），还要在后台把缺的续拉回来。
+        local inline_count = type(item.replies) == "table" and #item.replies or 0
+        local total = tonumber(item.reply_count or item.replies_total) or inline_count
+        -- replies_total 只有续拉成功后才写：非 nil 说明这批已经补过，
+        -- 收起后再展开只恢复显示，不再拉一次同样的页（番茄会多请求）。
+        local fetched_before = item.replies_total ~= nil
+        if inline_count > 0 and (inline_count >= total or fetched_before) then
             item.replies_expanded = true
             self:_refreshAfterReplyChange()
             return true
         end
-        -- 首次展开：先显示「正在加载」再取数（v6 内联数据走 nextTick，很快）。
+        -- 首次展开：先显示已有的内联回复，同时取缺的部分。
+        -- 没有内联时也要显示「正在加载」。
         item.replies_expanded = true
         item.replies_loading = true
         self:_refreshAfterReplyChange()
-        self:_fetchReplies(item, nil)
+        self:_fetchReplies(item, item.replies_cursor)
         return true
     end
     if piece.action == "more_replies" then
@@ -500,7 +508,8 @@ end
 function ThoughtPopupWidget:_fetchReplies(item, cursor)
     if type(self.on_replies) ~= "function" then
         item.replies_loading = false
-        item.replies_expanded = false
+        -- 续拉不可用时，有内联回复仍要能看：别把展开态关掉（会「点一下弹回去」）。
+        item.replies_expanded = type(item.replies) == "table" and #item.replies > 0
         self:_refreshAfterReplyChange()
         return
     end
@@ -509,21 +518,42 @@ function ThoughtPopupWidget:_fetchReplies(item, cursor)
         item.replies_loading = false
         if ok and type(result) == "table" and type(result.replies) == "table" then
             item.replies = item.replies or {}
-            for _, r in ipairs(result.replies) do item.replies[#item.replies + 1] = r end
+            -- 内联首屏与续拉第一页可能重叠（都从 offset 0 起）：按
+            -- user_name|text 去重，避免展开后同一条回复出现两遍。
+            local seen = {}
+            for _, r in ipairs(item.replies) do
+                seen[tostring(r.user_name or "") .. "\0" .. tostring(r.text or "")] = true
+            end
+            local added = 0
+            for _, r in ipairs(result.replies) do
+                local key = tostring(r.user_name or "") .. "\0" .. tostring(r.text or "")
+                if not seen[key] then
+                    seen[key] = true
+                    item.replies[#item.replies + 1] = r
+                    added = added + 1
+                end
+            end
             item.replies_total = tonumber(result.total) or #item.replies
             item.replies_more = result.has_more == true
             item.replies_cursor = result.cursor
+            -- 服务端还有余量、但这页一条新的都没拿到（游标不动）时，
+            -- 关掉「继续加载」避免读者反复点同一页。
+            if item.replies_more and added == 0 and #result.replies > 0 then
+                item.replies_more = false
+            end
             item.replies_expanded = true
         else
-            item.replies_expanded = false
-            item.replies_error = tostring(err or result or "未知原因")
+            -- 续拉失败不能连已经内联的几条一起收走，否则读作「点不开/弹回去」。
+            item.replies_expanded = type(item.replies) == "table" and #item.replies > 0
+            item.replies_more = false
         end
         widget:_refreshAfterReplyChange()
     end
     local ok_call = pcall(self.on_replies, item, cursor, done)
     if not ok_call then
         item.replies_loading = false
-        item.replies_expanded = false
+        item.replies_expanded = type(item.replies) == "table" and #item.replies > 0
+        item.replies_more = false
         self:_refreshAfterReplyChange()
     end
 end

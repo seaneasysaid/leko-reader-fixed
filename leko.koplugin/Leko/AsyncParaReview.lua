@@ -56,10 +56,12 @@ local AsyncParaReview = {
 }
 
 -- 同一类任务只留一个在飞（见 start）。
-local workers = { counts = nil, comments = nil, auth = nil }
+local workers = { counts = nil, comments = nil, auth = nil, replies = nil }
 
-local LANES = { counts = "background", comments = "foreground", auth = "background" }
-local LABELS = { counts = "段评计数", comments = "段评正文", auth = "段评凭证" }
+local LANES = { counts = "background", comments = "foreground", auth = "background",
+    replies = "foreground" }
+local LABELS = { counts = "段评计数", comments = "段评正文", auth = "段评凭证",
+    replies = "段评回复" }
 
 --[[--
 计数表是 `{ [pid] = count }`，pid 从 0 起。
@@ -129,6 +131,25 @@ local function runJob(job)
         return {
             ok = true,
             counts = countsToPairs(counts),
+            host = ParaComments.hostKey(source),
+        }
+    end
+
+    if job.kind == "replies" then
+        -- 二级回复续拉：/api/comment 内联只带前几条，这里补其余。
+        local replies, total, has_more, cursor, err = ParaComments.fetchReplies(book,
+            job.chapter_index, source, job.comment_id,
+            { cursor = job.cursor, count = job.count, pid = job.pid,
+              paragraphs = job.paragraphs })
+        if type(replies) ~= "table" then
+            return { ok = false, error = tostring(err or "二级回复获取失败") }
+        end
+        return {
+            ok = true,
+            replies = replies,
+            total = total,
+            has_more = has_more == true,
+            cursor = cursor,
             host = ParaComments.hostKey(source),
         }
     end
@@ -261,6 +282,7 @@ end
 开始一个段评请求。
 
 kind       "counts"（本章评论计数）| "comments"（某一段的评论正文）
+           | "replies"（某条评论的二级回复续拉）
            | "auth"（凭证预热：确保书山 JWT 可用，缺了就后台登录）
 job.book   当前 book 表（fork 后子进程会拿到同一份副本）
 job.source 当前书源（同上）
@@ -269,13 +291,16 @@ job.paragraphs
            本章段落文本（model.paragraphs）。只有七猫要用：它按段落内容指纹
            定位，子进程得拿同一份段落才能算出同样的指纹。fork 直接复制内存，
            不经过序列化，所以带它没有代价。
+job.comment_id / job.count
+           replies 专用：评论 ID / 本页条数。
 callback   function(ok, payload, err)。payload.counts_map（counts）或
-           payload.list / payload.para_text / payload.page（comments）。
+           payload.list / payload.para_text / payload.page（comments）或
+           payload.replies / payload.total / payload.has_more / payload.cursor（replies）。
 
 同一类任务重复发起时，前一个会被取消（superseded）。返回 worker 句柄。
 ]]--
 function AsyncParaReview:start(kind, job, callback)
-    if kind ~= "counts" and kind ~= "comments" and kind ~= "auth" then
+    if kind ~= "counts" and kind ~= "comments" and kind ~= "auth" and kind ~= "replies" then
         return nil, "未知的段评任务类型"
     end
     job = job or {}
@@ -289,7 +314,9 @@ function AsyncParaReview:start(kind, job, callback)
         source = job.source,
         chapter_index = tonumber(job.chapter_index) or 0,
         pid = tonumber(job.pid),
-        cursor = tonumber(job.cursor),
+        cursor = job.cursor,  -- 回复游标是字符串/时间戳，不能 tonumber 丢精度
+        comment_id = job.comment_id,
+        count = tonumber(job.count),
         force = job.force == true,
         -- 与正文下载并行（只对 counts 有意义，见 Leko/ProcessBudget 的伴随通道）。
         companion = job.companion == true,
@@ -324,6 +351,8 @@ function AsyncParaReview:start(kind, job, callback)
             chapter_index = worker.chapter_index,
             pid = worker.pid,
             cursor = worker.cursor,
+            comment_id = worker.comment_id,
+            count = worker.count,
             force = worker.force,
             paragraphs = worker.paragraphs,
         }
@@ -359,7 +388,7 @@ function AsyncParaReview:start(kind, job, callback)
         label = LABELS[kind],
         lane = LANES[kind],
         companion = worker.companion,
-        priority = (kind == "comments") and 85 or 2,
+        priority = (kind == "comments" or kind == "replies") and 85 or 2,
         on_start = spawn,
         on_preempt = function() self:cancel(kind, "preempted") end,
         on_error = function(err)
