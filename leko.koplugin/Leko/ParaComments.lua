@@ -834,7 +834,15 @@ local function normalizeReplies(raw)
                 pics = normalizeImages(from_segments)
             end
             if body ~= "" or #pics > 0 then
+                -- 服务端回复 id（没有就留空）：续拉去重优先用它，
+                -- 否则同一用户的两条相同内容（「顶」）会被误判成重复。
+                -- 只收字符串/数字，避免个别接口把 id 给成 table 后被 tostring
+                -- 成 "table: 0x…"、导致所有回复共用同一个 key。
+                local raw_id = r.id or r.reply_id or r.comment_id
+                local reply_id = (type(raw_id) == "string" or type(raw_id) == "number")
+                    and tostring(raw_id) or ""
                 out[#out + 1] = {
+                    id = reply_id,
                     user_name = name ~= "" and name or "匿名",
                     reply_to_user_name = trim(text(r.reply_to_user_name or r.reply_to_name
                         or r.reply_to_user or r.reply_to)),

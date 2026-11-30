@@ -5,6 +5,44 @@
 > `0.17.24 → 0.16.0-fixed.3`。下方其余 0.17.x 条目是本次编号变更之前的内部迭代记录，
 > 保留原号以便与提交历史对照。
 
+## [0.16.0-fixed.6.6] - 2026-11-30（小迭代）
+
+> **本次九项：设备控制与排版设置的交互修复、段评回复去重、字重刻度去死区，不升版本号、不新增功能。** 书源、书架、阅读进度和已下载章节不受影响。
+
+### 🎨 排版
+- **字重刻度砍掉负区间死区**（`Leko/FontWeight.lua`、`Leko/LayoutSettingsView.lua`）：`FontWeight.MIN` 由 `-3` 改为 `0`，滑块收敛为 `0 ~ 5.5 / 0.25`（22 档）。原 `-3 ~ 0` 的 13 个吸附点在 `factor()` 里全部返回 0（没有更细的字体可退），占了半个滑块却毫无效果；旧存档里的负数由 `clamp()` 收到 0，`factor()` 仍为 0，视觉不变。
+
+### 🐛 修复
+- **开关状态与真实状态脱节**（`Leko/DeviceControlView.lua`）：`Switch:onTapSwitch()` 会先自行翻转再回调，原先 `toggleRow` 把传入值当结果回写，`set` 失败时开关停在翻转后的样子。现改为 `pcall(set, on)` 后 `pcall(get)` 读真实状态回写，失败即弹回原位；夜间模式、翻页动画、段评三个开关统一走这条路径。
+- **滑块提交失败后显示值与设备不符**（`Leko/DeviceControlView.lua`）：`levelRow.apply()` 原先先 `render(v)` 再 `pcall(set, v)`，设备没接受时界面已经显示新亮度。现改为 set 成功才 `render(v)`，失败 `render(get())` 回滚并提示「调整未完成」。
+- **拖动途中关面板丢失本次调整**（`Leko/InkStyle.lua`、两个设置页）：`pan_release` 在面板关闭后不会送达，拖动值只停在预览。新增 `Slider:flush()` 与 `BottomSheet:flushSliders()`，`onCloseSheet`（点面板外 / 返回键）与两个 View 的 `close()`（关闭按钮）都调用，三条关闭路径都会补提交。
+- **恢复默认排版写回已卸载的字体**（`Leko/LayoutSettingsView.lua`）：恢复前先用 `FontSelectionView.validateSelection()` 校验快照字体能否加载，失败回退 `cfont` 并置 `style._font_fallback_pending`，由 `ReaderView:consumeFontFallbackNotice()` 统一提示，不再静默 fallback。
+- **二级回复去重误杀同内容回复**（`Leko/ParaComments.lua`、`Leko/review_popup/widget.lua`）：`normalizeReplies()` 保留服务端 `id`（只收 string/number，防 table 被 `tostring` 成 `table: 0x…`）；`widget.lua` 去重改为 `seen_ids` / `seen_legacy_text` 双表——有 id 按 id 判重，旧缓存无 id 才用 `user_name\0text` 兜底，两条 id 不同但内容相同不误杀。无需升 `COMMENTS_CACHE_VERSION`。
+
+### ♻️ 清理
+- **`isNightMode()` 恒 false 的 7 处死分支**（`Leko/ReaderView.lua`）：夜间模式改走 KOReader 全局 framebuffer 反转后，页眉、页脚、标题、正文、气泡、页面背景的 `isNightMode() and COLOR_*` 三元永远走日间分支。现统一收敛为固定日间色，删掉 `chrome_color` 及 `fgcolor`/`bgcolor` 冗余传参；函数本身保留，仅为兼容可能的外部调用。
+- **段评 face 缓存无上限**（`Leko/review_popup/face_factory.lua`）：缓存键含字号（12~72/0.5）× 字重（0~5.5/0.25）× 6 个变体，反复调排版会持续堆 face（每个还带 fallback 链）。新增 `MAX_FACE_CACHE = 128` 与 `face_cache_count`，到顶清空，`clearCache()` 同步重置。
+- 过时注释：`doc_weight 0-3`、`字重 -3~5.5` 等 5 处统一为 `0~5.5`。
+
+### 验证
+- 115 个 Lua 文件语法全过；设置 UI 全过（新增 flush 提交、开关回弹、`FontWeight.MIN == 0` 断言）；段评结构 34/34；样式 15/15 + 14/14；页表签名专测 4/4；页脚端到端 `11/12 → 12/12`。
+- Kindle / Kobo 双机部署，`Leko/` 下 113 个 `.lua` 与仓库全树 0 差异。
+
+## [0.16.0-fixed.6.6] - 2026-11-29（小迭代）
+
+> **本次两项：段评气泡不再挤占正文、章末页「本章页数」修正，不升版本号、不新增功能。** 书源、书架、阅读进度和已下载章节不受影响。
+
+### 🎨 排版
+- **段评气泡不再为正文让位**（`Leko/Paginator.lua`、`Leko/ReaderView.lua`）：删掉 `fitBodyLines()` 的 `tail_reserve` 参数及末行重排分支，正文恒按 `geometry.content_width` 整宽排版；`marker_width` 去掉 `content_width / 6` 截断，改用实测宽度判断。末行装不下 `[N]` 时新增 `marker_only` 独占行，行高取 `smallTextHeight(para_marker_face, bold)` 而非正文行高；页底剩余高度不足时回退贴末行并置 `marker_clamp`，渲染层据此左收气泡避免出屏。气泡命中区仍按真实落点计算，翻页边界不变。
+
+### 🐛 修复
+- **章末页「本章页数」差一页**（`Leko/ReaderView.lua`）：页表在段评计数异步到手前按「无气泡」建好，计数到达后 `reflowForParaReview()` 只重排当前页、`_chapter_page_cache` 未重建，章末页起点落在旧表末页之前被退化命中前一页（`11/12`、`12/13`）。现在 `_chapterPagesSignature()` 纳入 `para_counts`（有评论段号 + `math.min(n, 100)` 归一）及全部影响分页的样式字段，`_footerChapterPages()` 比对签名失配即丢弃旧表并重启构建；`_stepChapterPageTable()` 每批开头复核签名，避免分批途中计数到手产生「半旧半新」混合页表。
+
+### 验证
+- 115 个 Lua 文件语法全过；段评结构检查 26/26；页表签名专测 4/4；端到端复现旧表 `11/12` → 签名失配重建 → 新表 `12/12`。
+- 真分页器四种场景：末行放得下 `T40:[7]`、放不下 `T45:-|M0:[7]`、无气泡 `T45:-`、页底只剩一行 `T45:[7]:C`。
+- Kindle / Kobo 双机部署，`Leko/` 下 105 个 `.lua` 与仓库全树 0 差异。
+
 ## [0.16.0-fixed.6.6] - 2026-11-28
 
 > **本次重点：阅读界面与设置页整体重做。** 排版、设备控制改成不遮正文的底部弹窗，排版刻度细化到连续档；顶/底菜单统一风格；翻页动画与全刷交回 KOReader 全局设置；新增横屏阅读与退出自动回竖屏。书源、书架、阅读进度和已下载章节不受影响。

@@ -259,7 +259,7 @@ end
 --- the centered popup passes its frame width so a width change re-paginates.
 --- contrast (optional) shifts every block's gray level; a change re-lays out
 --- because the colors are baked into the pieces.
---- doc_weight (optional) body font weight 0-3; a change re-lays out because
+--- doc_weight (optional) body font weight 0~5.5; a change re-lays out because
 --- the embolden strength is baked into the faces.
 function PageRenderer:setContent(items, doc_font_name, doc_font_size, doc_margins, height_ratio, content_width, contrast, doc_weight, doc_font_index)
     self.items = items or {}

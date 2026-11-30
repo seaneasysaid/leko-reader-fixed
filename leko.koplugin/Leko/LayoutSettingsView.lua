@@ -15,7 +15,7 @@
   └──────────────────────────────────┘
 
 滑块刻度直接对齐阅读器排版：
-  字号 12~72 / 0.5；字重 -3~5.5 / 0.25；行距 80%~200% / 10%；
+  字号 12~72 / 0.5；字重 0~5.5 / 0.25；行距 80%~200% / 10%；
   段间距 0~2em / 0.25em；左右边距 8~48 / 2；上下边距 2~40 / 2。
 leko 不是 crengine，字重与段距按 Leko/FontWeight.lua、ReaderView 的
 paragraph_spacing_em 换算到自己的渲染语义；数值语义由 ReaderView:applyStyleChange
@@ -59,6 +59,8 @@ function LayoutSettingsView:new(opts)
     local sheet
     local function apply(fn) if type(opts.onApply) == "function" then opts.onApply(fn) end end
     local function close(after)
+        -- 「关闭」按钮直接走 close，不经过 onCloseSheet：先落滑块的值。
+        if sheet then sheet:flushSliders() end
         UIManager:close(sheet, "ui")
         if type(after) == "function" then UIManager:nextTick(after) end
     end
@@ -88,6 +90,8 @@ function LayoutSettingsView:new(opts)
     local step_w = W.px(42)
     local value_w = W.px(56)
     local slider_w = inner_w - label_w - 2 * step_w - value_w
+    -- 面板关闭时 flush 正在拖动的滑块（与设备控制页同一套收尾）。
+    local sliders = {}
 
     -- formatter 把吸附后的刻度换成统一口径的显示值；拖动中也实时刷新。
     local function sliderRow(label, minimum, maximum, step, value, callback, formatter)
@@ -107,6 +111,7 @@ function LayoutSettingsView:new(opts)
             callback = function(v) callback(v); render(v, "ui") end,
             dirty = dirty,
         }
+        sliders[#sliders + 1] = slider
         local function nudge(delta)
             local v = snap(slider.value + delta, minimum, maximum, step)
             render(v, "ui")
@@ -212,18 +217,40 @@ function LayoutSettingsView:new(opts)
             UIManager:show(require("ui/widget/notification"):new{ text = "已保存为默认排版" })
         end,
         "恢复默认排版", function()
+            local fell_back = false
             apply(function(s)
                 -- 优先读用户保存过的快照；从没保存过才回退出厂默认。
                 local saved = Storage:getSavedDefaultReaderStyle()
                 local default = saved or Storage:getDefaultReaderStyle()
+                -- 快照里的字体可能后来被卸载：先校验能否加载，不能就回退
+                -- 系统字体，否则会写回一个打不开的字体名（渲染时静默 fallback，
+                -- 用户以为「恢复默认没生效」）。提示交给 applyStyleChange 里
+                -- 已有的 consumeFontFallbackNotice 统一弹。
+                local ok, usable = pcall(FontSelectionView.validateSelection, {
+                    font_path = default.body_font,
+                    face_index = default.body_font_index,
+                    display_name = default.body_font_display_name,
+                })
+                if not ok then usable = nil end
+                fell_back = not usable
                 for _, key in ipairs(layout_keys) do s[key] = default[key] end
+                if fell_back then
+                    s.body_font = "cfont"
+                    s.body_font_index = nil
+                    s.body_font_display_name = "系统默认（简体中文优先）"
+                    s._font_fallback_pending = true
+                end
             end)
-            UIManager:show(require("ui/widget/notification"):new{ text = "已恢复默认排版" })
+            -- 回退字体时由 consumeFontFallbackNotice 统一提示，这里不再叠一条。
+            if not fell_back then
+                UIManager:show(require("ui/widget/notification"):new{ text = "已恢复默认排版" })
+            end
         end)
     body[#body + 1] = VerticalSpan:new{ width = W.px(6) }
     body[#body + 1] = W.pill("关闭", inner_w, function() close() end, W.px(40))
 
     sheet = W.bottomSheet(body, function() close() end)
+    sheet.sliders = sliders
     sheet.onCloseWidget = function()
         if type(opts.onClosed) == "function" then opts.onClosed() end
     end

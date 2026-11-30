@@ -1,11 +1,11 @@
 --[[--
 正文字重（style.body_weight）。
 
-字重范围：-3 ~ 5.5，步长 0.25。leko 不是 crengine，没有
+字重范围：0 ~ 5.5，步长 0.25。leko 不是 crengine，没有
 setFontBaseWeight，所以这里把字重刻度映射成 FreeType 仿粗强度：
 
-  * <= 0      → 不变粗（负数没有更细的字体可退）
-  * 0 ~ 3     → 沿用原四档 0 / 1/8 / 1/4 / 3/8，负整数之间线性插值
+  * 0         → 不变粗（再往下没有更细的字体可退，负区间是死区，已砍掉）
+  * 0 ~ 3     → 沿用原四档 0 / 1/8 / 1/4 / 3/8，相邻整数之间线性插值
   * 3 ~ 5.5   → 3/8 线性升到 1/2
 
 旧存档里的 0/1/2/3 完全保持原来的视觉效果；新档位只是把中间插值补细。
@@ -25,7 +25,9 @@ FontWeight.LEVELS = {
     { label = "中粗", factor = 1 / 4 },
     { label = "加粗", factor = 3 / 8 },
 }
-FontWeight.MIN = -3
+-- 下限取 0：-3~0 的 13 个吸附点 factor() 全是 0（没有更细的字体可退），
+-- 滑块占了一半却毫无效果。旧存档里的负数由 clamp 收到 0，视觉不变。
+FontWeight.MIN = 0
 FontWeight.MAX = 5.5
 FontWeight.STEP = 0.25
 -- 强制仿粗，避免被换成真实 Bold 文件（否则档位会压成两档）。
@@ -38,7 +40,7 @@ local function basename(path)
     return tostring(path or ""):match("([^/\\]+)$") or tostring(path or "")
 end
 
--- 吸附到 0.25 刻度，并夹在 -3 ~ 5.5 内。
+-- 吸附到 0.25 刻度，并夹在 0 ~ 5.5 内。
 function FontWeight.clamp(value)
     local number = tonumber(value) or 0
     if number < FontWeight.MIN then number = FontWeight.MIN end

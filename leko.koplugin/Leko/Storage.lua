@@ -1370,7 +1370,7 @@ function Storage:getDefaultReaderStyle()
         text_align = "left",
         -- 旧字段，仅保留兼容。
         body_bold = false,
-        -- 字重沿用 -3~5.5 刻度 / 0.25；旧 0-3 四档视觉不变
+        -- 字重沿用 0~5.5 刻度 / 0.25；旧 0-3 四档视觉不变
         -- （正常 / 微粗 / 中粗 / 加粗，见 Leko/FontWeight.lua）。
         body_weight = 0,
         -- 夜间模式: dark background with light text.
@@ -1401,7 +1401,7 @@ function Storage:getReaderStyle()
     for key, value in pairs(saved) do style[key] = value end
     -- 旧字段一律清掉，避免旧粗体存档残留。
     style.body_bold = false
-    -- 字重沿用 -3~5.5 / 0.25 连续刻度：吸附到刻度但不取整到旧四档，
+    -- 字重沿用 0~5.5 / 0.25 连续刻度：吸附到刻度但不取整到旧四档，
     -- 否则用户设的 1.75 会在每次打开时被读成 2。
     local ok_weight, FontWeight = pcall(require, "Leko/FontWeight")
     if ok_weight then

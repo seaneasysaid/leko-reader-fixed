@@ -136,6 +136,14 @@ function Slider:_apply(value, committing)
     if committing and type(self.callback) == "function" then self.callback(value) end
 end
 
+-- 面板在拖动途中被关掉时，pan_release 不会再送达；把当前预览值提交，
+-- 否则这次拖动在设备上不会生效（亮度/色温停在拖动前的值）。
+function Slider:flush()
+    if not self._dragging then return end
+    self._dragging = nil
+    self:_apply(self.value, true)
+end
+
 function Slider:onGesture(ges)
     local kind = ges.ges
     local start = ges.start_pos or ges.pos
@@ -334,6 +342,14 @@ function BottomSheet:init()
     end
 end
 
+-- 把正在拖动的滑块落值。点「关闭」按钮走 UIManager:close，不经过
+-- onCloseSheet，所以两个入口都要显式调一次；Slider:flush 幂等。
+function BottomSheet:flushSliders()
+    for _, slider in ipairs(self.sliders or {}) do
+        if type(slider.flush) == "function" then slider:flush() end
+    end
+end
+
 function BottomSheet:onTapOutside(_, ges)
     -- 面板内的 tap 由子控件处理；这里只关「面板上方」的空白区域。
     local panel_h = self.panel_dimen and self.panel_dimen.h or 0
@@ -363,7 +379,11 @@ function S.bottomSheet(content, on_close)
         frame,
     }
     sheet.panel_dimen = frame:getSize()
-    sheet.onCloseSheet = on_close
+    -- 关面板前先把拖动中的滑块落值（点面板外/按返回键都会走这里）。
+    sheet.onCloseSheet = function()
+        sheet:flushSliders()
+        if type(on_close) == "function" then on_close() end
+    end
     return sheet
 end
 

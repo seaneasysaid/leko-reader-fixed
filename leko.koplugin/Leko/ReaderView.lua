@@ -321,16 +321,42 @@ end
 
 function ReaderView:_chapterPagesSignature(chapter)
     local style = self.style or {}
+    -- 段评气泡会改变分页：末行放不下时气泡独占一行，页起点随之整体前移。
+    -- 计数是异步到手的，页表常先按「无气泡」建好；若不把计数纳入指纹，
+    -- 当前页重排成「有气泡」后页脚仍查旧表，章末页会被匹配成 N-1/N。
+    -- 只编码有评论的 pid + 计数（>99 的气泡都显示 99+，宽度相同）。
+    local counts_sig = ""
+    local model = self.page and tonumber(self.page.chapter_index) == chapter
+        and self.page.chapter_model or nil
+    if model and type(model.para_counts) == "table" then
+        local keys, n_keys = {}, 0
+        for pid, value in pairs(model.para_counts) do
+            local n = tonumber(value)
+            if n and n > 0 then
+                n_keys = n_keys + 1
+                keys[n_keys] = tostring(pid) .. ":" .. tostring(math.min(n, 100))
+            end
+        end
+        table.sort(keys)
+        counts_sig = table.concat(keys, ",")
+    end
     return table.concat({
         tostring(self.book and self.book.id or ""),
         tostring(chapter),
         tostring(Screen:getWidth()), tostring(Screen:getHeight()),
         tostring(style.body_font or ""), tostring(style.body_font_index or 0),
         tostring(style.body_font_size or 0), tostring(style.body_weight or 0),
+        -- 分页只读 paragraph_spacing 的实际像素值（em 只是它的设置来源，
+        -- applyStyleChange 会先换算成像素），所以指纹只跟踪像素值。
         tostring(style.line_spacing or 0), tostring(style.paragraph_spacing or 0),
         tostring(style.margin_left or 0), tostring(style.margin_right or 0),
         tostring(style.margin_top or 0), tostring(style.margin_bottom or 0),
-        tostring(style.show_header and 1 or 0),
+        tostring(style.show_header and 1 or 0), tostring(style.show_footer and 1 or 0),
+        tostring(style.indent and 1 or 0), tostring(style.para_review_enabled and 1 or 0),
+        tostring(style.title_font or ""), tostring(style.title_font_index or 0),
+        tostring(style.title_font_size or 0), tostring(style.title_bold and 1 or 0),
+        tostring(style.title_margin_top or 0), tostring(style.title_margin_bottom or 0),
+        counts_sig,
     }, "|")
 end
 
@@ -369,6 +395,18 @@ end
 function ReaderView:_stepChapterPageTable(state)
     if self._closing or self._chapter_page_build ~= state then return end
     local chapter = state.chapter
+    -- 页表分批构建（每 tick 几页），段评计数可能在两批之间到手并让当前页重排。
+    -- 此时继续跑会得到「前半无气泡、后半有气泡」的混合页表；丢弃重来。
+    -- 只在构建目标章就是当前页时比对：翻到别章后 self.page 的 model 不属于
+    -- 这一章，读出来是空指纹，会把页表白白重启一次。
+    if self.page and tonumber(self.page.chapter_index) == chapter then
+        local signature = self:_chapterPagesSignature(chapter)
+        if signature ~= state.signature then
+            self._chapter_page_build = nil
+            self:_startChapterPageTable(chapter, signature)
+            return
+        end
+    end
     local finished = false
     local produced = 0
     while produced < CHAPTER_PAGES_PER_TICK and state.total < CHAPTER_PAGES_MAX do
@@ -502,7 +540,7 @@ function ReaderView:buildFooterStatus(page, geometry)
     local width = math.max(1, geometry.content_width or (geometry.screen_width
         - geometry.left - geometry.right))
     local height = geometry.footer_height
-    local chrome_color = self:isNightMode() and Blitbuffer.COLOR_WHITE or nil
+    -- 夜间模式由 framebuffer 全局反转负责，这里始终按日间配色绘制。
 
     -- ⭐ 右边那串数字长度不固定（「9/12 3.05%」和「456/789 88.88%」差很多），
     -- 所以不按固定比例切左右，而是**先量右格实际宽度，剩下的全给左格**。
@@ -512,7 +550,6 @@ function ReaderView:buildFooterStatus(page, geometry)
         face = geometry.chrome_face,
         padding = 0,
         max_width = width,
-        fgcolor = chrome_color,
     }
     local gap = Screen:scaleBySize(10)
     local right_width = math.max(1, right_text_widget:getSize().w)
@@ -525,7 +562,6 @@ function ReaderView:buildFooterStatus(page, geometry)
             face = geometry.chrome_face,
             padding = 0,
             max_width = left_width,
-            fgcolor = chrome_color,
         },
     }
     local right = RightContainer:new{
@@ -647,7 +683,8 @@ end
 -- ⭐ 夜间模式与 KOReader 全局一致：走 KOReader 全局 Screen.night_mode，
 -- 由 framebuffer 级反转（硬件灰度反转 / bb:invert）把整屏日间配色翻成夜间。
 -- leko 自己**不再另画黑底白字**，否则会被 framebuffer 再反一次=没效果。
--- 保留这个函数只为兼容既有调用点，恒返回 false（即页面始终按日间色绘制）。
+-- 页面内的 7 处三元分支已在本版收敛成固定日间色，内部无调用点；保留这个
+-- 函数只为兼容可能的外部调用，恒返回 false。
 function ReaderView:isNightMode()
     return false
 end
@@ -680,11 +717,10 @@ function ReaderView:buildReadingPage(page)
         table.insert(group, UI.vspace(geometry.header_offset or 0))
         cursor_y = cursor_y + vspace_height(geometry.header_offset or 0)
         -- Header: chapter title left-aligned, Wi-Fi + battery (no clock) on the right.
-        local chrome_color = self:isNightMode() and Blitbuffer.COLOR_WHITE or nil
+        -- 夜间模式由 framebuffer 全局反转负责，这里始终用日间前景色。
         local status = self:_headerStatusText()
         local status_widget = TextWidget:new{
             text = status, face = geometry.chrome_face, padding = 0,
-            fgcolor = chrome_color,
         }
         local status_width = status_widget:getSize().w
         local gap = Screen:scaleBySize(10)
@@ -699,7 +735,6 @@ function ReaderView:buildReadingPage(page)
                         or (page.chapter_title or self.book.title),
                     face = geometry.chrome_face, padding = 0,
                     max_width = title_width,
-                    fgcolor = chrome_color,
                 },
             },
             HorizontalSpan:new{ width = gap },
@@ -736,11 +771,8 @@ function ReaderView:buildReadingPage(page)
                         lang = "zh-CN",
                         alignment = "left",
                         alignment_strict = true,
-                        fgcolor = self:isNightMode() and Blitbuffer.COLOR_WHITE or nil,
-                        -- TextBoxWidget paints its own buffer filled with
-                        -- bgcolor (default white); night mode must match the
-                        -- dark page background or the title becomes a block.
-                        bgcolor = self:isNightMode() and Blitbuffer.COLOR_BLACK or nil,
+                        -- 夜间由 framebuffer 全局反转，标题固定日间配色；
+                        -- TextBoxWidget 的 bgcolor 用默认白底即可（反转后自然变黑）。
                     },
                 },
             })
@@ -760,7 +792,6 @@ function ReaderView:buildReadingPage(page)
                 line_height = self.style.line_spacing or 0.28,
                 lang = "zh-CN",
                 bold = geometry.body_bold or false,
-                fgcolor = self:isNightMode() and Blitbuffer.COLOR_WHITE or nil,
                 alignment = "left",
                 alignment_strict = true,
             }
@@ -783,11 +814,10 @@ function ReaderView:buildReadingPage(page)
             end
             local row_widget = line_container
             if element.para_marker then
-                -- 段评气泡：紧跟在段末行文字之后。分页器已经为它让出宽度
-                -- （见 Paginator.fitBodyLines 的 tail_reserve），所以这里读文字
-                -- 实测宽度就能得到精确的落点。用固定尺寸的容器包一层，
-                -- 保证 OverlapGroup / HorizontalGroup 算出来的行高仍然是
-                -- element.height —— 整个页面的纵向累加不能被打乱。
+                -- 段评气泡：跟在段末行文字之后；放不下时分页器会单独排一行
+                -- （element.marker_only），这里同样按文字实测宽度定落点。
+                -- 用固定尺寸的容器包一层，保证 OverlapGroup / HorizontalGroup
+                -- 算出来的行高仍然是 element.height —— 整个页面的纵向累加不能被打乱。
                 local text_size = body_widget:getSize()
                 local text_width = math.max(0, math.ceil((text_size and text_size.w) or 0))
                 local inline_offset = 0
@@ -799,9 +829,9 @@ function ReaderView:buildReadingPage(page)
                 local marker_gap = geometry.para_marker_gap or 0
                 local marker_widget = TextWidget:new{
                     text = element.para_marker,
-                    -- 与分页器预留宽度时用的**同一个** face、同一个 bold 与同一个 gap
+                    -- 与分页器判断宽度时用的**同一个** face、同一个 bold 与同一个 gap
                     -- （都在 geometry 里，由 Paginator 一处算出来）。任何一项对不上，
-                    -- 气泡宽度就与预留宽度不一致，命中区随之偏移。
+                    -- 气泡宽度就会与判断宽度不一致，命中区随之偏移。
                     face = geometry.para_marker_face or geometry.body_face,
                     padding = 0,
                     -- 气泡只有一行，不需要额外的行距裕量；给了反而会把
@@ -809,7 +839,6 @@ function ReaderView:buildReadingPage(page)
                     line_height = 0,
                     lang = "zh-CN",
                     bold = geometry.para_marker_bold == true,
-                    fgcolor = self:isNightMode() and Blitbuffer.COLOR_WHITE or nil,
                 }
                 local marker_size = marker_widget:getSize()
                 local marker_width = math.max(1, math.ceil((marker_size and marker_size.w) or 1))
@@ -820,7 +849,13 @@ function ReaderView:buildReadingPage(page)
                 -- OverlapGroup 的坐标原点是 HorizontalGroup 里
                 -- HorizontalSpan{width = geometry.left} 之后的位置，
                 -- 所以这里只需要行内偏移 + 文本宽度 + 一道缝。
+                -- marker_only 行没有正文，text_width=0，气泡自然落在行首。
                 local marker_x = inline_offset + text_width + marker_gap
+                -- 页底兜底：气泡贴着满行画时可能出屏，往左收到内容区里。
+                if element.marker_clamp then
+                    marker_x = math.min(marker_x,
+                        math.max(0, geometry.content_width - marker_width))
+                end
                 marker_holder.overlap_offset = { marker_x, 0 }
                 row_widget = OverlapGroup:new{
                     dimen = Geom:new{ w = geometry.content_width, h = element.height },
@@ -875,7 +910,7 @@ function ReaderView:buildReadingPage(page)
         height = geometry.screen_height,
         bordersize = 0,
         padding = 0,
-        background = self:isNightMode() and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE,
+        background = Blitbuffer.COLOR_WHITE,
         group,
     }
 end
@@ -1091,6 +1126,12 @@ function ReaderView:reflowForParaReview()
         -- 这一章没有任何段落要挂气泡（计数为空，或与本代完全相同）：排版一字未动，
         -- 屏幕上已经是最终画面，页脚百分比也由同一批元素决定。这里就该什么都不刷 ——
         -- 无条件 rebuild 一次等于为「什么都没变」在屏幕上盖一层残影。
+        -- 例外：本页没气泡、但别的页有气泡时，本页页号不变而分母会变。
+        -- 只有页表签名真的失配才刷新一次页脚，避免白刷。
+        local cache = self._chapter_page_cache
+        if cache and cache.signature ~= self:_chapterPagesSignature(page.chapter_index) then
+            self:refreshFooterFromCache("ui")
+        end
         return true
     end
     -- 气泡挤进段末行，那一行的可用宽度变窄，后面每一行都重新折行 —— 屏幕上现有的
@@ -1773,7 +1814,7 @@ function ReaderView:_presentParaComments(paragraph_index, payload, ctx)
         -- 番茄 2.2.0-fixed.6：弹窗字色与正文对齐。旧值 7 会把作者行的浅灰
         -- 全部压成纯黑，层级全毁；0 = 内容纯黑、辅助信息保持浅灰。
         contrast = 0,
-        -- 弹窗字重跟随正文（字重刻度 -3~5.5），face_factory 统一换算仿粗。
+        -- 弹窗字重跟随正文（字重刻度 0~5.5），face_factory 统一换算仿粗。
         doc_font_weight = self.style.body_weight or 0,
         -- fanqie 原版没有「点左右半屏翻页」，弹窗内只靠上下滑/滚动翻评论。
         -- 保持 1:1：不传 tap_to_page，点击评论正文不再翻页（action 行/图片仍响应）。

@@ -53,7 +53,7 @@ local ThoughtPopupWidget = InputContainer:extend{
     },
     height_ratio = 0.70,
     contrast = 9,
-    -- 正文字重 0-3（style.body_weight）：弹窗跟随正文加仿粗，见 face_factory。
+    -- 正文字重 0~5.5（style.body_weight）：弹窗跟随正文加仿粗，见 face_factory。
     doc_font_weight = 0,
     close_callback = nil,
     dialog = nil,
@@ -518,17 +518,35 @@ function ThoughtPopupWidget:_fetchReplies(item, cursor)
         item.replies_loading = false
         if ok and type(result) == "table" and type(result.replies) == "table" then
             item.replies = item.replies or {}
-            -- 内联首屏与续拉第一页可能重叠（都从 offset 0 起）：按
-            -- user_name|text 去重，避免展开后同一条回复出现两遍。
-            local seen = {}
+            -- 内联首屏与续拉第一页可能重叠（都从 offset 0 起）。去重规则：
+            --   1) 两边都有服务端 id → 按 id 判重（同人同句「顶」不误杀）；
+            --   2) 已内联的是旧缓存条目（没有 id）→ 只能用 user_name|text 兜底；
+            --   3) 两条都有 id 但 id 不同 → 即使内容相同也是两条真实回复，不能误杀。
+            local function replyTextKey(r)
+                return tostring(r.user_name or "") .. "\0" .. tostring(r.text or "")
+            end
+            local function replyIdKey(r)
+                local id = r.id
+                if id ~= nil and tostring(id) ~= "" then return "id:" .. tostring(id) end
+                return nil
+            end
+            local seen_ids, seen_legacy_text = {}, {}
             for _, r in ipairs(item.replies) do
-                seen[tostring(r.user_name or "") .. "\0" .. tostring(r.text or "")] = true
+                local idkey = replyIdKey(r)
+                if idkey then
+                    seen_ids[idkey] = true
+                else
+                    seen_legacy_text[replyTextKey(r)] = true
+                end
             end
             local added = 0
             for _, r in ipairs(result.replies) do
-                local key = tostring(r.user_name or "") .. "\0" .. tostring(r.text or "")
-                if not seen[key] then
-                    seen[key] = true
+                local idkey = replyIdKey(r)
+                local dup = seen_legacy_text[replyTextKey(r)]
+                if idkey then dup = dup or seen_ids[idkey] end
+                if not dup then
+                    if idkey then seen_ids[idkey] = true
+                    else seen_legacy_text[replyTextKey(r)] = true end
                     item.replies[#item.replies + 1] = r
                     added = added + 1
                 end

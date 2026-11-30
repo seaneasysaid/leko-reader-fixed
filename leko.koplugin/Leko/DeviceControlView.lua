@@ -40,6 +40,8 @@ function DeviceControlView:new(opts)
     opts = opts or {}
     local sheet
     local function close()
+        -- 「关闭」按钮直接走 close，不经过 onCloseSheet：先落滑块的值。
+        if sheet then sheet:flushSliders() end
         UIManager:close(sheet, "ui")
     end
     -- setDirty(nil, ...) 只入队刷新队列、不标脏 widget：自绘滑块/开关必须
@@ -89,6 +91,8 @@ function DeviceControlView:new(opts)
     local step_w = W.px(42)
     local value_w = W.px(52)
     local slider_w = inner_w - label_w - 2 * step_w - value_w
+    -- 面板关闭时要 flush 正在拖动的滑块（见 InkStyle.BottomSheet:onCloseSheet）。
+    local sliders = {}
 
     local function levelRow(label, get, lo, hi, set)
         local ok, value = pcall(get)
@@ -109,17 +113,27 @@ function DeviceControlView:new(opts)
         end
         local function apply(v)
             v = math.max(lo, math.min(hi, v))
-            render(v, "ui")
             local ok2 = pcall(set, v)
-            if not ok2 then
-                UIManager:show(require("ui/widget/notification"):new{ text = label .. "调整未完成" })
+            if ok2 then
+                render(v, "ui")
+                return
             end
+            -- 设备没接受这个值：滑块和数字退回真实状态，别让界面显示一个
+            -- 根本没生效的亮度/色温（否则再打开时读 get() 会突然跳回去）。
+            local ok_get, actual = pcall(get)
+            if ok_get and type(actual) == "number" then
+                render(math.max(lo, math.min(hi, actual)), "ui")
+            else
+                render(math.max(lo, math.min(hi, value)), "ui")
+            end
+            UIManager:show(require("ui/widget/notification"):new{ text = label .. "调整未完成" })
         end
         slider = W.Slider:new{
             width = slider_w, minimum = lo, maximum = hi, step = 1,
             value = value, callback = apply,
             preview_callback = preview, dirty = dirty,
         }
+        sliders[#sliders + 1] = slider
         preview(value)
         body[#body + 1] = W.HorizontalGroup:new{
             W.label(label, label_w, 18, true, "left"),
@@ -177,9 +191,14 @@ function DeviceControlView:new(opts)
 
     local function toggleRow(title, subtitle, get, set, id)
         local sw
+        -- Switch 会先自行翻转再回调，传入的 on 只是「想变成的值」；set 可能
+        -- 失败（夜间模式依赖 devicelistener、翻页动画依赖 G_reader_settings），
+        -- 此时把翻转值当结果回写会让开关与真实状态脱节。统一按 get() 读回
+        -- 的真实状态回写：成功就保持，失败就弹回原位。
         sw = W.switch(get() == true, function(on)
-            set(on)
-            W.setSwitchOn(sw, on)
+            pcall(set, on)
+            local ok, actual = pcall(get)
+            W.setSwitchOn(sw, ok and actual == true or false)
             dirty("ui")
         end, nil, nil, dirty, id)
         local line = VerticalGroup:new{
@@ -244,6 +263,7 @@ function DeviceControlView:new(opts)
     body[#body + 1] = W.pill("关闭", inner_w, function() close() end, W.px(40))
 
     sheet = W.bottomSheet(body, close)
+    sheet.sliders = sliders
     sheet.onCloseWidget = function()
         if type(opts.onClosed) == "function" then opts.onClosed() end
     end

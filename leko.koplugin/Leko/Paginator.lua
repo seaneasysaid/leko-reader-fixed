@@ -107,7 +107,7 @@ end
 local function bodyMetrics(style)
     local base_face = resolveReaderFace(style, "body_font", "body_font_index",
         "body_font_display_name", style.body_font_size or 27)
-    -- 字重（0-3）：返回带仿粗强度的手工 face + 交给控件的 bold 标记。
+    -- 字重（0~5.5）：返回带仿粗强度的手工 face + 交给控件的 bold 标记。
     -- 测量与绘制都走同一个 face/bold，行宽才不会两边对不上。
     local face, bold = FontWeight.apply(base_face, style.body_weight)
     local probe = TextBoxWidget:new{
@@ -129,9 +129,12 @@ local function measuredHeight(widget)
     return math.max(1, math.ceil((size and size.h) or 1))
 end
 
-local function smallTextHeight(face)
-    local widget = TextWidget:new{ text = "测", face = face, padding = 0 }
-    return measuredHeight(widget)
+local function smallTextHeight(face, bold)
+    local widget = TextWidget:new{ text = "测", face = face, padding = 0,
+        lang = "zh-CN", bold = bold or false }
+    local height = measuredHeight(widget)
+    if widget.free then widget:free() end
+    return height
 end
 
 function Paginator:getGeometry(style)
@@ -166,12 +169,12 @@ function Paginator:getGeometry(style)
     end
     local chrome_face = Font:getFace("smallinfofont", 17)
     local chrome_height = smallTextHeight(chrome_face)
-    -- 段评气泡用**正文那一套字体**的小一号（正文的 80%，最小 11px）+ 粗体 ——
+    -- 段评气泡用**正文那一套字体**的小一号（正文的 90%，最小 11px）+ 粗体 ——
     -- 番茄插件的 `a.para-comment` 就是这个规格（0.8em / bold / 行内跟随正文字体），
     -- 读者自定义的中文字体在这个尺寸上通常比 smallinfofont 更像正文。
-    -- 必须是**固定**的一档：分页器按这个 face 给段末行预留宽度（fitBodyLines 的
-    -- tail_reserve），渲染层按它画气泡 —— 两边要是用了不同的 face，气泡就会偏出
-    -- 命中区，读者点气泡会变成翻页。
+    -- 必须是**固定**的一档：分页器按这个 face 判断末行是否放得下气泡，
+    -- 渲染层也按它画气泡 —— 两边要是用了不同的 face，判断和落点就会错位，
+    -- 读者点气泡会变成翻页。
     local marker_size = math.max(11,
         math.floor((tonumber(style.body_font_size) or 27) * PARA_MARKER_FONT_RATIO))
     -- resolveReaderFace 在字体坏掉时会改写 style 作为修复。bodyMetrics 刚跑过一次，
@@ -180,6 +183,9 @@ function Paginator:getGeometry(style)
         "body_font_index", "body_font_display_name", marker_size)
     local para_marker_face = (marker_ok and marker_face)
         or Font:getFace("smallinfofont", marker_size)
+    -- 气泡独占行时只需要气泡自己的高度，不必占一整行正文的行高。
+    -- bold 与渲染层保持一致：若字体有真实粗体变体，字高也可能跟着变。
+    local para_marker_line_height = smallTextHeight(para_marker_face, PARA_MARKER_BOLD)
     -- Small fixed gap between the physical top edge and the header, so the
     -- header does not touch the screen edge. Only reserve it while the
     -- header is actually shown; with a hidden header the body starts at
@@ -215,6 +221,7 @@ function Paginator:getGeometry(style)
         para_marker_face = para_marker_face,
         para_marker_bold = PARA_MARKER_BOLD,
         para_marker_gap = Screen:scaleBySize(PARA_MARKER_GAP),
+        para_marker_line_height = para_marker_line_height,
         header_offset = header_offset,
         header_height = header_height,
         footer_height = footer_height,
@@ -223,12 +230,12 @@ function Paginator:getGeometry(style)
 end
 
 
--- 量一个短串在给定 face 下的像素宽度。段评气泡要按它给段末行让位，而渲染层用
--- 同一个 TextWidget 配置画气泡，两边量出来的宽度才一致。
+-- 量一个短串在给定 face 下的像素宽度。分页器用它判断末行是否放得下段评气泡，
+-- 渲染层用同一个 TextWidget 配置画气泡，两边量出来的宽度才一致。
 --
 -- bold 必须与渲染层传的一致：TextWidget 内部会走 Font:getAdjustedFace，
 -- 若正文那一族存在**真实的粗体变体**，调整后的 face 字宽会变 —— 只在一侧加粗
--- 会让预留宽度与气泡实际宽度对不上，气泡就偏出命中区了。
+-- 会让判断宽度与气泡实际宽度对不上，气泡就偏出命中区了。
 local function measureTextWidth(value, face, bold)
     local widget = TextWidget:new{ text = tostring(value or ""), face = face,
         padding = 0, lang = "zh-CN", bold = bold or false }
@@ -360,18 +367,10 @@ end
 -- width instead of moving otherwise fitting glyphs to obey break preferences.
 -- One bounded window is measured once; no paragraph/glyph records survive it.
 --[[--
-把一段文本按可用宽度贪心切成若干行。
-
-`tail_reserve` 是给**最后一行**末尾的段评标记预留的宽度（不需要段评时传 nil，行为
-与改动前完全一致）。标记只挂在一段的最后一行，所以这里刻意不改动前面的行：
-
-  1. 先按整宽贪心求行；
-  2. 末行本来就装得下标记（整宽 - 末行实际宽度 >= 预留）→ 完全不重排；
-  3. 装不下 → 从末行起点起，用「整宽 - 预留」重排末行及它挤出来的后续行。
-
-这样只有真正需要让位的那一段末行会变短，其余行和整体分页都不受影响。
+把一段文本按可用宽度贪心切成若干行。正文永远按整宽排，不受段评气泡影响；
+气泡放不下时由 makePage 单独排一行（见那里对 marker_needs_line 的处理）。
 ]]--
-local function fitBodyLines(text, chars, face, width, bold, tail_reserve)
+local function fitBodyLines(text, chars, face, width, bold)
     local probe = TextWidget:new{ text = text, face = face, padding = 0,
         lang = "zh-CN", bold = bold or false }
     probe:getSize()
@@ -393,29 +392,6 @@ local function fitBodyLines(text, chars, face, width, bold, tail_reserve)
         local last = fitEnd(offset, width)
         lines[#lines + 1] = { offset = offset, end_offset = last }
         offset = last + 1
-    end
-
-    local reserve = tonumber(tail_reserve) or 0
-    local narrowed = width - reserve
-    if reserve > 0 and narrowed >= 1 and next(lines) ~= nil then
-        local tail_start = lines[#lines].offset
-        local tail_text = table.concat(chars, "", tail_start, lines[#lines].end_offset)
-        local tail_probe = TextWidget:new{ text = tail_text, face = face, padding = 0,
-            lang = "zh-CN", bold = bold or false }
-        local tail_size = tail_probe:getSize()
-        local tail_width = tail_size and tail_size.w or 0
-        if tail_probe.free then tail_probe:free() end
-        if tail_width + reserve > width then
-            local head = {}
-            for index = 1, #lines - 1 do head[index] = lines[index] end
-            local scan = tail_start
-            while scan <= #chars do
-                local last = fitEnd(scan, narrowed)
-                head[#head + 1] = { offset = scan, end_offset = last }
-                scan = last + 1
-            end
-            lines = head
-        end
     end
 
     if probe.free then probe:free() end
@@ -459,6 +435,7 @@ function Paginator:makePage(book, requested_position, style)
     }
 
     local remaining_height = geometry.content_height
+    local marker_line_height = geometry.para_marker_line_height or geometry.body_line_height
 
     if at_chapter_start then
         local title_face = resolveReaderFace(style, "title_font", "title_font_index",
@@ -520,7 +497,7 @@ function Paginator:makePage(book, requested_position, style)
     while chapter_index == position.chapter and paragraph_index <= #model.paragraphs do
         local paragraph = model.paragraphs[paragraph_index]
         local paragraph_length = paragraphLength(model, paragraph_index)
-        -- 段评（可选）：本段有评论时，段末行尾部要挂一个 [N] 气泡。
+        -- 段评（可选）：本段有评论时，段末挂一个 [N] 气泡（放不下就另起一行）。
         -- 计数表由 ParaComments 预先放进 model.para_counts（纯内存查询，
         -- 分页过程本身绝不发网络请求）；段落号是服务端给的 0 基非空段序号。
         local paragraph_marker = nil
@@ -528,15 +505,15 @@ function Paginator:makePage(book, requested_position, style)
         if style.para_review_enabled == true and type(model.para_counts) == "table" then
             local count = tonumber(model.para_counts[paragraph_index - 1])
             if count and count > 0 then
-                -- 超过 99 条就只说「99+」：三位数会把段末行的留白撑得太宽，
-                -- 而读者也不必知道到底是 137 条还是 349 条。
+                -- 超过 99 条就只说「99+」：气泡太长既不好点也不好看，
+                -- 读者也不必知道到底是 137 条还是 349 条。
                 paragraph_marker = count > 99 and "[99+]"
                     or ("[" .. tostring(math.floor(count)) .. "]")
+                -- 用气泡的真实宽度判断「末行还放不放得下」。正文不再让位，
+                -- 所以不能再截断这个宽度，否则会把放不下的气泡误判成放得下。
                 marker_width = measureTextWidth(paragraph_marker,
                     geometry.para_marker_face or geometry.body_face,
                     geometry.para_marker_bold) + (geometry.para_marker_gap or 0)
-                -- 极端计数不该把正文挤成窄条。
-                marker_width = math.min(marker_width, math.floor(geometry.content_width / 6))
             end
         end
         local paragraph_done = false
@@ -565,16 +542,26 @@ function Paginator:makePage(book, requested_position, style)
             -- This table is now strictly bounded instead of mirroring the full
             -- chapter-sized paragraph.
             local layout_chars = Util.utf8Chars(layout_text)
-            -- 只有「本段最后一行落在这一批里」时才需要为气泡让位；中间的窗口
-            -- 不传预留宽度，分页结果与没有段评时完全相同。
-            local tail_reserve = (marker_width > 0 and not has_more) and marker_width or nil
+            -- 正文永远按整宽排；段评气泡不再挤压正文，放不下就另起一行。
             local lines = fitBodyLines(layout_text, layout_chars, geometry.body_face,
-                geometry.content_width, geometry.body_bold, tail_reserve)
+                geometry.content_width, geometry.body_bold)
             if has_more and #lines > 1 then
                 -- Refill the final window row before painting it.
                 local tail = table.remove(lines)
                 window_count = tail.offset - 1 - prefix_length
                 next_byte = next_byte - #table.concat(layout_chars, "", tail.offset)
+            end
+            -- 只在「本段最后一行落在这一批里」时判断气泡能否跟在正文后。
+            -- 测量用与渲染同一个 face/bold/gap，避免末行看着有空位却画不下。
+            local marker_on_last_line = false
+            local marker_needs_line = false
+            if marker_width > 0 and not has_more and #lines > 0 then
+                local last = lines[#lines]
+                local last_text = table.concat(layout_chars, "", last.offset, last.end_offset)
+                local last_width = measureTextWidth(last_text,
+                    geometry.body_face, geometry.body_bold)
+                marker_on_last_line = last_width + marker_width <= geometry.content_width
+                marker_needs_line = not marker_on_last_line
             end
 
             for line_index, line in ipairs(lines) do
@@ -591,6 +578,13 @@ function Paginator:makePage(book, requested_position, style)
                     local next_layout_offset = next_line and next_line.offset or (prefix_length + window_count + 1)
                     local next_char = content_char_index + math.max(0, next_layout_offset - prefix_length - 1)
                     local is_last_line = line_index == #lines
+                    local marker_line_room = is_last_line and not has_more and marker_needs_line
+                        and remaining_height >= geometry.body_line_height + marker_line_height
+                    local marker_on_this_line = is_last_line and not has_more and marker_on_last_line
+                    -- 页面底端连独占行都放不下时，退回贴着末行画，保证气泡不丢。
+                    local marker_clamp = is_last_line and not has_more and marker_needs_line
+                        and not marker_line_room
+                    if marker_clamp then marker_on_this_line = true end
 
                     table.insert(page.elements, {
                         type = "line",
@@ -600,13 +594,31 @@ function Paginator:makePage(book, requested_position, style)
                         start_char = content_char_index + math.max(0, line.offset - prefix_length - 1),
                         next_char = next_char,
                         paragraph_end = is_last_line and not has_more,
-                        -- 段评气泡只落在本段最后一行；它是渲染层要画的文本，
-                        -- 也是点击命中区（矩形）的依据。
-                        para_marker = (is_last_line and not has_more) and paragraph_marker or nil,
+                        -- 段评气泡只在放得下时跟着末行；否则由下面单独排一行。
+                        -- 它是渲染层要画的文本，也是点击命中区（矩形）的依据。
+                        para_marker = marker_on_this_line and paragraph_marker or nil,
+                        -- 页底兜底：气泡贴末行画时渲染层把它往左收，避免出屏。
+                        marker_clamp = marker_on_this_line and marker_clamp or nil,
                     })
                     page.used_height = page.used_height + geometry.body_line_height
                     remaining_height = remaining_height - geometry.body_line_height
                     added_line = true
+
+                    if is_last_line and not has_more and marker_needs_line and marker_line_room then
+                        table.insert(page.elements, {
+                            type = "line",
+                            text = "",
+                            height = marker_line_height,
+                            paragraph = paragraph_index,
+                            start_char = next_char,
+                            next_char = next_char,
+                            paragraph_end = true,
+                            marker_only = true,
+                            para_marker = paragraph_marker,
+                        })
+                        page.used_height = page.used_height + marker_line_height
+                        remaining_height = remaining_height - marker_line_height
+                    end
 
                     if not is_last_line and remaining_height < geometry.body_line_height then
                         page.next_position = makePosition(book, chapter_index, paragraph_index, next_char)

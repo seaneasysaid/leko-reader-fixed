@@ -27,6 +27,10 @@ local FaceFactory = {
     emoji_path = nil,
     font_paths_cache = {},
     face_cache = {},
+    face_cache_count = 0,
+    -- 缓存条目上限：key 含字号（12~72/0.5）× 字重（0~5.5/0.25）× 6 个变体，
+    -- 反复调排版会持续堆 face（每个还带 fallback 链）。弱内存设备上必须封顶。
+    MAX_FACE_CACHE = 128,
     fallback_cache = {}, -- path|size -> FontFaceObj (fallback faces shared across variants)
 }
 
@@ -43,7 +47,7 @@ FaceFactory.VARIANTS = {
 }
 
 -- 弹窗只跟正文「字重」，不拿对比度当粗细用（那是栅格 gamma，拿去加粗会糊）。
--- 档位与换算统一走 Leko/FontWeight.lua：范围 -3~5.5 / 步长 0.25，
+-- 档位与换算统一走 Leko/FontWeight.lua：范围 0~5.5 / 步长 0.25，
 -- 旧四档 0/1/2/3 的视觉效果保持不变。
 local FontWeight = require("Leko/FontWeight")
 
@@ -287,7 +291,7 @@ end
 --- @param font_name string|nil KOReader 字体标识（"cfont" 或字体文件路径）
 --- @param size number 已按屏幕 DPI 缩放的像素字号（取 body_face.size）
 --- @param variant string key of VARIANTS
---- @param doc_weight number|nil 正文字重 0-3（0/nil = 常规）
+--- @param doc_weight number|nil 正文字重 0~5.5（0/nil = 常规）
 --- @param face_index number|nil 字体文件内字面序号（TTC，style.body_font_index）
 function FaceFactory:getFace(font_name, size, variant, doc_weight, face_index)
     variant = variant or "content"
@@ -328,13 +332,21 @@ function FaceFactory:getFace(font_name, size, variant, doc_weight, face_index)
     end
 
     if face then
+        -- 到顶清空而不是维护 LRU：face 会按需重建，最坏只是一次弹窗重绘
+        -- 稍慢；Lua 里维护顺序队列反而容易漏删、泄漏。
+        if self.face_cache_count >= self.MAX_FACE_CACHE then
+            self.face_cache = {}
+            self.face_cache_count = 0
+        end
         self.face_cache[key] = face
+        self.face_cache_count = self.face_cache_count + 1
     end
     return face
 end
 
 function FaceFactory:clearCache()
     self.face_cache = {}
+    self.face_cache_count = 0
     self.fallback_cache = {}
     self.font_paths_cache = {}
 end
