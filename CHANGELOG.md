@@ -5,6 +5,66 @@
 > `0.17.24 → 0.16.0-fixed.3`。下方其余 0.17.x 条目是本次编号变更之前的内部迭代记录，
 > 保留原号以便与提交历史对照。
 
+## [0.16.0-fixed.6.7] - 2026-12-02（小迭代·Kobo 段评配图崩溃）
+
+> 6.7 在 Kobo（KOReader v2026.07.2 / FW 4.38.23697 / 1264×1680）上点开带配图的段评直接崩掉 KOReader。
+> 与 6.7 的改动无关 —— 出错代码自 11-30 起一个字没动过（与备份逐字节相同），是 **Kobo 这条路径第一次被执行到**才暴露。
+> 不升版本号，只改段评配图的黑边检测和表情表，不动任何数据格式。
+
+### 💥 崩溃
+
+```
+./luajit: plugins/leko.koplugin/Leko/review_popup/pages.lua:478: 'struct Color8' has no member named 'r'
+stack traceback:
+	pages.lua:478: in function 'is_black_color'
+	pages.lua:495: in function 'column_is_black'
+	pages.lua:503: in function 'run'
+	pages.lua:508: in function 'detect_bars_from_bb'
+	pages.lua:534: in function '_measureOne'
+	pages.lua:551: in function 'measurePics'
+	widget.lua:341: in function '_refreshImageArea'
+```
+
+**根因**：`bb:getPixel()` 返回的是 **FFI cdata**，七种颜色类型的字段互不相同：
+
+| 类型 | 字段 |
+|---|---|
+| Color4L / Color4U / Color8 | 只有 `a` |
+| Color8A | `a` + `alpha` |
+| ColorRGB16 | 只有 `v` |
+| ColorRGB24 | `r` / `g` / `b` |
+| ColorRGB32 | `r` / `g` / `b` / `alpha` |
+
+旧代码用 `if c.r ~= nil then` 探测类型。在 cdata 上读一个**不存在的成员**，LuaJIT 会**直接抛错**，
+不会返回 nil —— 所以 `c.r ~= nil` 这行判断本身就是崩溃点。灰度位图（Kobo 段评配图解码给出
+`Color8`）时必崩，Kindle 上用到的路径恰好都是 RGB，一直没触发。
+
+### 🐞 修复
+
+- **`Leko/review_popup/pages.lua`**：删掉按字段探测类型的写法，改为**按位图类型一次性选好灰度读取器**：
+  - `gray_reader(bb)`：`bb:isRGB()` 为真 → `c:getColor8().a`（七种颜色类型都实现了 `getColor8()`）；
+    否则直接读 `c.a`（非 RGB 只有 BB4/BB8/BB8A，像素类型都带 `a`）。
+  - `column_is_black` 改为接收已转好的灰度数值，并守卫 `nil`。
+  - 类型判断从「每像素一次」降到「每张图一次」，逐像素循环里只做一次数值比较，比原来更快、零分配。
+- 复核 `isRGB()` 可用性：它定义在 `BB_mt`，而 `ffi/blitbuffer.lua:2558-2565` 会把 `BB_mt.__index`
+  的方法复制进全部 6 种 BlitBuffer metatable，所以每种位图都能调用。
+
+### 🐞 表情码补表
+
+- **`Leko/Emoticon.lua`**：Kobo 日志 `02:55:29` 实录 `未收录的段评表情码: [极道]`，
+  补进 MAP（`[极道]`→😎，表规模 170 → 171）。
+
+### ✅ 验证
+
+- 新增 `verify_color8.js`（11 项）：源码形状 10 项 + 运行时行为 1 项（用带 `__index` 陷阱的伪 cdata
+  复刻 `Color8` 读 `r` 抛错，验证新逻辑 4 条分支全通，并确认旧写法确实会抛错 —— 保证测试本身有效）。
+- 表情测试扩到 15 项（新增 `[极道]`），`MAP=171 QQ_EMOT=105`。
+- Lua 语法 116/116、存储单测 6/6、结构与编码审计 48+17，全绿。
+- Kobo 实机复核：换文件后 `02:55:09` 起完整一轮 30 次带图段评分页（40 条评论、`content_h` 20516–26697、
+  36.8–88.8ms）无 traceback、无 Leko 相关 ERROR/WARN。
+- 说明：Kobo 日志里的 `crengine font` 注册失败（`arshuyuansongg30_bd.ttf` / `ub_arming.ttf`）是设备自带
+  加密字体，KOReader 自己每次都报，与插件无关。
+
 ## [0.16.0-fixed.6.7] - 2026-12-01（Kindle 实机日志回归）
 
 > 6.6 部署到 Kindle Voyage（KOReader v2026.07.2）跑了一轮，按 `crash.log` 的实际记录收口。

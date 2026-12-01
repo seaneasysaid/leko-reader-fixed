@@ -472,13 +472,23 @@ function PageRenderer:_imagePath(pic)
     return self.pic_dir .. "/" .. name
 end
 
---- 颜色是否接近纯黑（兼容 8bpp 灰度与 RGB32 两种位图）。
-local function is_black_color(c)
-    if not c then return false end
-    if c.r ~= nil then
-        return c.r < 16 and c.g < 16 and c.b < 16
+--- 取像素灰度的读取器（按位图类型一次性选好，避免逐像素分配）。
+-- 坑：getPixel() 返回的是 FFI cdata，七种颜色类型字段各不相同——
+-- Color4L / Color4U / Color8 / Color8A 只有 a，ColorRGB16 只有 v，
+-- 只有 ColorRGB24 / ColorRGB32 才有 r / g / b。在 cdata 上读一个不存在的
+-- 字段，LuaJIT 会直接抛 "<struct> has no member named <field>"，不会返回 nil，
+-- 所以绝不能靠 "c.r ~= nil" 之类去探测类型（Kobo 上就是这么崩的）。
+-- 做法：按 bb:isRGB() 分流。RGB 系列走 getColor8() 转灰度（七种类型都实现了
+-- 这个方法），灰度系列直接读 a 字段，全程零分配。
+local function gray_reader(bb)
+    if bb:isRGB() then
+        return function(c) return c:getColor8().a end
     end
-    return (c.a or 0) < 16
+    return function(c) return c.a end
+end
+
+local function is_black_gray(gray)
+    return gray < 16
 end
 
 --- 检测左右两侧整列纯黑的边条（expand 转码模板补的画布）。
@@ -492,7 +502,8 @@ local function detect_side_bars_impl(w, h, get_pixel)
     local step_y = math.max(1, math.floor(h / 32))
     local function column_is_black(x)
         for y = 0, h - 1, step_y do
-            if not is_black_color(get_pixel(x, y)) then return false end
+            local gray = get_pixel(x, y)
+            if not gray or not is_black_gray(gray) then return false end
         end
         return true
     end
@@ -521,8 +532,11 @@ local function detect_side_bars_impl(w, h, get_pixel)
 end
 
 local function detect_bars_from_bb(bb, w, h)
+    local read_gray = gray_reader(bb)
     return detect_side_bars_impl(w, h, function(x, y)
-        return bb:getPixel(x, y)
+        local c = bb:getPixel(x, y)
+        if not c then return nil end
+        return read_gray(c)
     end)
 end
 
