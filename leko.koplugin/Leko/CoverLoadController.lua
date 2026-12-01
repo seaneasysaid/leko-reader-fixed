@@ -1,5 +1,6 @@
 local AsyncCoverFetch = require("Leko/AsyncCoverFetch")
 local CoverService = require("Leko/CoverService")
+local GcStep = require("Leko/GcStep")
 local ProcessBudget = require("Leko/ProcessBudget")
 
 local CoverLoadController = {}
@@ -99,13 +100,21 @@ function CoverLoadController:load(job)
                     self:_finish()
                     return
                 end
-                collectgarbage("collect")
-                local decoded, decoded_prepared, err = CoverService:fetch(result, width, height)
-                ProcessBudget:release(granted)
-                self:_finish()
-                if not isCurrent(self, generation, job) then return end
-                if decoded then self:_ready(job, decoded, decoded_prepared, result)
-                else self:_fail(job, err or "本地封面无法解码") end
+                -- 整堆 GC 挪到分帧里：这里紧接着就是位图解码，两个大活叠在一起
+                -- 会让书架卡住近一秒（Kindle 上尤其明显）。
+                GcStep:before(function()
+                    if not isCurrent(self, generation, job) then
+                        ProcessBudget:release(granted)
+                        self:_finish()
+                        return
+                    end
+                    local decoded, decoded_prepared, err = CoverService:fetch(result, width, height)
+                    ProcessBudget:release(granted)
+                    self:_finish()
+                    if not isCurrent(self, generation, job) then return end
+                    if decoded then self:_ready(job, decoded, decoded_prepared, result)
+                    else self:_fail(job, err or "本地封面无法解码") end
+                end, { frames = 3, interval = 0.03 })
             end,
             on_error = function(err)
                 if self.decode_ticket == ticket then self.decode_ticket = nil end

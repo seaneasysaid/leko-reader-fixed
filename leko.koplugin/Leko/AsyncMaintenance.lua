@@ -100,18 +100,6 @@ function AsyncMaintenance:start()
     if ticket.state == "queued" then self.budget_ticket = ticket end
 end
 
-function AsyncMaintenance:cancel()
-    if self.scheduled then
-        local pending = self.scheduled
-        self.scheduled = nil
-        pcall(function() UIManager:unschedule(pending) end)
-    end
-    if self.budget_ticket and not self.worker then
-        ProcessBudget:cancel(self.budget_ticket)
-        self.budget_ticket = nil
-    elseif self.worker then
-        self:_preempt()
-    end
-end
-
+-- 曾经有一个 cancel()：全仓库无调用方，而且它的语义与 _preempt 不一致
+-- （_preempt 会重新 schedule()，cancel 却像是永久停止）。已移除，避免误导。
 return AsyncMaintenance

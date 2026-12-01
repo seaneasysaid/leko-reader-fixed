@@ -221,10 +221,17 @@ end
 
 function SourceView:init()
     self.source_controller = SourceManagementController:new{
-        on_catalog_ready = function(ok, err)
+        on_catalog_ready = function(ok, err, payload)
             if not ok then
                 UIManager:show(InfoMessage:new{ text = "书源准备失败：\n" .. tostring(err) })
                 return
+            end
+            local oversized = tonumber(payload and payload.oversized or 0) or 0
+            if oversized > 0 and oversized ~= self._oversized_notice_count then
+                self._oversized_notice_count = oversized
+                UIManager:show(Notification:new{
+                    text = string.format("有 %d 个书源超过单条大小上限，未显示在列表中", oversized),
+                })
             end
             self:_scheduleRefresh(true)
         end,

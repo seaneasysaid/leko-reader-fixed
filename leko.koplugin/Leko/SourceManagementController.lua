@@ -55,12 +55,12 @@ function SourceManagementController:ensureCatalog()
     local pending = {}
     self.catalog_ticket = pending
     local ticket
-    ticket = AsyncSourceCatalog:ensure(function(ok, err)
+    ticket = AsyncSourceCatalog:ensure(function(ok, err, payload)
         if self.closed or generation ~= self.catalog_generation then return end
         if self.catalog_ticket ~= pending and self.catalog_ticket ~= ticket then return end
         self.catalog_ticket = nil
         if type(self.options.on_catalog_ready) == "function" then
-            pcall(self.options.on_catalog_ready, ok, err)
+            pcall(self.options.on_catalog_ready, ok, err, payload)
         end
     end)
     if self.catalog_ticket == pending then self.catalog_ticket = ticket end

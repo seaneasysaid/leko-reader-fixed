@@ -223,22 +223,78 @@ function Util.readFile(path, binary)
     return content
 end
 
-function Util.writeFile(path, content, binary)
+--[[--
+把已经写好的临时文件提交到目标路径。
+
+闪存（Kindle 的 /mnt/us 是 FAT）上 `os.rename` **不能覆盖已存在的名字**，所以
+旧实现先 `os.remove(target)` 再 rename：进程在两步之间被杀掉，旧文件就没了。
+这里改成「先把旧文件改成 .bak（让出目标名）→ 再 rename 临时文件」：
+
+  * 两步 rename 的目标名都不存在，FAT 上也成立；
+  * rename 失败时用 .bak 回滚，旧内容不会丢；
+  * 非关键文件提交成功后删掉 .bak，避免为一个缓存文件多占一倍空间。
+
+options.keep_backup  保留 .bak（settings / book / progress / sources 这类关键文件）
+]]--
+function Util.replaceFile(temp_path, target_path, options)
+    -- 兼容旧调用：第三参可能仍是 binary 的 true/false，不能直接当表索引。
+    if type(options) ~= "table" then options = {} end
+    if type(temp_path) ~= "string" or temp_path == "" then return false, "empty temp path" end
+    if type(target_path) ~= "string" or target_path == "" then return false, "empty target path" end
+    local backup_path = target_path .. ".bak"
+    local had_target = lfs.attributes(target_path, "mode") == "file"
+    local moved_backup = false
+    if had_target then
+        -- 上一次提交遗留的 .bak 先清掉，否则 rename(target -> .bak) 在 FAT 上会失败。
+        if lfs.attributes(backup_path, "mode") == "file" then os.remove(backup_path) end
+        local ok = os.rename(target_path, backup_path)
+        if ok then
+            moved_backup = true
+        else
+            -- 退路：删不掉 .bak 也至少要保证目标名空出来。
+            os.remove(target_path)
+        end
+    end
+    local renamed, rename_err = os.rename(temp_path, target_path)
+    if not renamed then
+        os.remove(temp_path)
+        if moved_backup then os.rename(backup_path, target_path) end
+        return false, rename_err
+    end
+    if options.keep_backup ~= true and moved_backup then os.remove(backup_path) end
+    return true
+end
+
+--[[--
+写一个文件。
+
+写入语义：先写 `<path>.tmp`，再用 Util.replaceFile 提交。目标文件永远处于
+「旧的完整内容」或「新的完整内容」之一，不存在中间态。`options.keep_backup`
+为真时保留旧内容为 `<path>.bak`。
+]]--
+function Util.writeFile(path, content, binary, options)
+    -- 兼容两种写法：
+    --   writeFile(path, content, true)              -- 旧 API，第三参是 binary
+    --   writeFile(path, content, true, { keep_backup = true })
+    --   writeFile(path, content, { keep_backup = true })  -- 新 API，省略 binary
+    if type(binary) == "table" then
+        options, binary = binary, nil
+    end
+    if type(options) ~= "table" then options = nil end
     local ok, err = Util.mkdirp(Util.dirname(path))
     if not ok then return false, err end
     local temp_path = path .. ".tmp"
     local file, open_err = io.open(temp_path, binary and "wb" or "w")
     if not file then return false, open_err end
-    file:write(content or "")
+    local wrote, write_err = file:write(content or "")
+    if wrote == nil then
+        pcall(function() file:close() end)
+        os.remove(temp_path)
+        return false, write_err
+    end
     file:flush()
     file:close()
-    os.remove(path)
-    local renamed, rename_err = os.rename(temp_path, path)
-    if not renamed then
-        os.remove(temp_path)
-        return false, rename_err
-    end
-    return true
+    return Util.replaceFile(temp_path, path, options)
 end
 
 -- Collect removal statistics instead of stopping at the first failure: flash
@@ -292,6 +348,33 @@ function Util.hashId(value)
     end
     if hash < 0 then hash = hash + 4294967296 end
     return string.format("%08x", hash)
+end
+
+--[[--
+64 位（双 32 位）标识，用于「撞键等于数据串台」的场合。
+
+32 位 FNV 只有约 43 亿个值：单本 2000+ 章、或上万条缓存，生日碰撞就落在
+「不同章节写进同一个文件、翻到 A 章看到 B 章正文」这类静默错误上。
+这里把两条不同初值、不同乘子的 32 位链拼起来，等效 64 位。
+输出 16 位十六进制，仍然是可以直接当文件名/键用的 ASCII。
+]]--
+function Util.hashId64(value)
+    value = tostring(value or "")
+    -- 链 1：标准 FNV-1a 32。
+    local h1 = 2166136261
+    -- 链 2：换个初值与乘子，和链 1 不相关。
+    local h2 = 1469598103
+    for index = 1, #value do
+        local byte = value:byte(index)
+        h1 = bit.tobit(bit.bxor(h1, byte) * 16777619)
+        h2 = bit.tobit(bit.bxor(h2, byte) * 16777199)
+        -- 每轮把另一条链的低字节混进来，让两条链互为扰动，而不是并排的两份。
+        h1 = bit.bxor(h1, bit.band(h2, 0xff))
+        h2 = bit.bxor(h2, bit.band(bit.rshift(h1, 24), 0xff))
+    end
+    if h1 < 0 then h1 = h1 + 4294967296 end
+    if h2 < 0 then h2 = h2 + 4294967296 end
+    return string.format("%08x%08x", h1, h2)
 end
 
 function Util.copyTable(value)

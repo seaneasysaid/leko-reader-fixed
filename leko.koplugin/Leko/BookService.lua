@@ -188,7 +188,17 @@ end
 
 local function chapterOnDisk(book, chapter_index)
     local path = chapterPath(book, chapter_index)
-    return path and lfs.attributes(path, "mode") == "file", path
+    if path and lfs.attributes(path, "mode") == "file" then return true, path end
+    -- 旧版 32 位哈希命名的章节文件：升级后新名字不存在，但旧文件可能还在。
+    -- 认它一次，用户已下载的章节不会因为换命名而全部作废。
+    local chapter = book and book.chapters and book.chapters[chapter_index]
+    if chapter and chapter.id ~= nil and tostring(chapter.id) ~= "" then
+        local legacy = Storage:getLegacyChapterPath(book.id, chapter_index, chapter.id)
+        if legacy and legacy ~= path and lfs.attributes(legacy, "mode") == "file" then
+            return true, legacy
+        end
+    end
+    return false, path
 end
 
 local function cacheKey(book_id, chapter_index)
@@ -1695,8 +1705,10 @@ function BookService:refreshChapterDownloadStates(book)
     local cached = 0
     for index, chapter in ipairs(chapters) do
         local expected = Storage:getChapterPath(book.id, index, chapter.id)
+        local legacy = Storage:getLegacyChapterPath(book.id, index, chapter.id)
         local present = filenames[Util.basename(expected)] == true
-        local path = expected
+            or (legacy ~= expected and filenames[Util.basename(legacy)] == true)
+        local path = present and filenames[Util.basename(expected)] == true and expected or legacy
         if not present and chapter.path and chapter.path ~= expected
                 and lfs.attributes(chapter.path, "mode") == "file" then
             present, path = true, chapter.path
@@ -1779,6 +1791,16 @@ function BookService:cancelPrefetch(book_id, keep_status)
     if state.worker then
         scheduleWorkerReap(state.worker)
         state.worker = nil
+    end
+    -- 窗口变化时被保留下来继续下载的旧 worker 也要收掉，否则关阅读器后
+    -- 它们还在后台跑（callback 已经摘了，用户看不到，但仍在占后台道和流量）。
+    if state.inflight then
+        for _, worker in pairs(state.inflight) do
+            if worker and not worker.finished and not worker.cancelled then
+                scheduleWorkerReap(worker)
+            end
+        end
+        state.inflight = nil
     end
     if not keep_status then state.status = "paused" end
     self:_notifyPrefetch(state)
@@ -1910,8 +1932,42 @@ function BookService:requestPrefetch(book, current_index, forward_count, backwar
     end
 
     if state.worker then
-        scheduleWorkerReap(state.worker)
+        -- 窗口变化时不要无条件杀掉正在跑的子进程：快速翻页会让窗口签名每一页都
+        -- 变，「下一章已经下到 80%」的 worker 就被反复丢弃，5 章窗口在快速阅读
+        -- 时永远跑不完，反而更常遇到「新章要等下载」，流量也白花。
+        -- 只有当它正在下的那一章已经不在新窗口里、或者 book 已经换成另一份时，
+        -- 才真的取消它。
+        local worker_index = tonumber(state.worker.chapter_index)
+        local still_wanted = state.book == book
+        if still_wanted then
+            still_wanted = false
+            if worker_index then
+                for _, value in ipairs(indices) do
+                    if value == worker_index then still_wanted = true; break end
+                end
+            end
+        end
+        if not still_wanted then
+            scheduleWorkerReap(state.worker)
+        else
+            -- 保留：让它把这一章下完。AsyncChapterPrefetch:_finish 会先把章节文件
+            -- 原子提交到 final_path，然后才 dispatchCallback —— 所以即使回调被摘掉，
+            -- 文件也已经落盘，下一次 isChapterDownloaded 就能看到，不会重复下载。
+            -- 摘掉 callback 是必须的：那个闭包抓着 book/self，留着就等于用一个
+            -- 「已经在跑的旧代 worker」把整本书钉在内存里。
+            local kept = state.worker
+            kept.callback = nil
+            state.inflight = state.inflight or {}
+            if worker_index then state.inflight[worker_index] = kept end
+        end
+        -- 不论保留与否都要从 state.worker 上摘下来：新的一代要接管这个字段。
         state.worker = nil
+    end
+    -- 已经自行跑完的 inflight 条目没人清，这里顺手收一遍。
+    if state.inflight then
+        for index, worker in pairs(state.inflight) do
+            if not worker or worker.finished or worker.cancelled then state.inflight[index] = nil end
+        end
     end
     state.generation = (state.generation or 0) + 1
     local generation = state.generation
@@ -1931,7 +1987,7 @@ function BookService:requestPrefetch(book, current_index, forward_count, backwar
     state.cached_after = 0
     state.queue = {}
     for _, index in ipairs(indices) do
-        if self:isChapterDownloaded(book, index) then
+        if self:isChapterDownloaded(book, index) or (state.inflight and state.inflight[index]) then
             if index < current_index then state.cached_before = state.cached_before + 1
             else state.cached_after = state.cached_after + 1 end
         else

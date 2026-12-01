@@ -24,6 +24,7 @@
 
 local rapidjson = require("rapidjson")
 local logger = require("logger")
+local ok_socket, socket = pcall(require, "socket")
 
 local Util = require("Leko/Util")
 local Http = require("Leko/Http")
@@ -41,6 +42,11 @@ ShushanAuth.TIMEOUT = 20
 -- Safety cap on the PoW loop.  Observed cost=1 solves in <100k iterations;
 -- a few million is generous and still fast in LuaJIT.
 ShushanAuth.MAX_COUNTER = 4000000
+-- 服务端给的 cost 之前没有上限：一次恶意挑战能让单次点击跑数亿次 SHA-256。
+-- 实测值是 1；钳到 32 已经比真实需要宽了两个数量级。
+ShushanAuth.MAX_COST = 32
+-- 整个求解循环的挂钟预算（秒）。正常挑战几十轮内就命中，走不到这个上限。
+ShushanAuth.SOLVE_BUDGET = 3
 -- Refresh this many seconds before actual expiry to avoid a race at the boundary.
 ShushanAuth.EXPIRY_SKEW = 60
 
@@ -120,13 +126,22 @@ function ShushanAuth:solveChallenge(host)
     local nonce = unhex(params.nonce)
     if not salt or not nonce then return nil, "人机验证挑战参数无效" end
     local prefix = text(params.keyPrefix)
+    -- cost 完全由服务端给，而书山有明文 HTTP 节点 —— 链路上任何人都能返回
+    -- cost=100000，让一次点击执行数亿次 SHA-256（设备卡死几小时）。
+    -- 实测 cost=1；这里钳到 32，并给整个循环一个挂钟预算兜底。
     local cost = math.max(1, tonumber(params.cost) or 1)
+    if cost > ShushanAuth.MAX_COST then cost = ShushanAuth.MAX_COST end
     local key_length = math.max(1, tonumber(params.keyLength) or 32)
     -- 前缀的十六进制串转成二进制，热循环里直接比字节：sha256 已经是 ~1µs/次
     -- （libcrypto 直调），每轮再做一次 hex 反而变成最贵的一步。
     local prefix_bytes = unhex(prefix)
     local counter = 0
     local derived = nil
+    local started = (socket and socket.gettime) and socket.gettime() or os.time()
+    local function budgetExceeded()
+        local now = (socket and socket.gettime) and socket.gettime() or os.time()
+        return (now - started) >= ShushanAuth.SOLVE_BUDGET
+    end
     while counter <= ShushanAuth.MAX_COUNTER do
         local key = sha256(salt .. nonce .. u32be(counter))
         for _ = 2, cost do key = sha256(key) end
@@ -142,6 +157,11 @@ function ShushanAuth:solveChallenge(host)
             break
         end
         counter = counter + 1
+        -- 每 64 轮查一次挂钟：正常 cost=1 的挑战几十轮内就解出来，
+        -- 走不到这里的检查；被喂了恶意参数时最多烧 SOLVE_BUDGET 秒。
+        if counter % 64 == 0 and budgetExceeded() then
+            return nil, "人机验证求解超出时间预算"
+        end
     end
     if not derived then return nil, "人机验证求解超时" end
 
@@ -170,7 +190,9 @@ function ShushanAuth:login(source)
     if credentials.email == "" or credentials.password == "" then
         return nil, "请先填写邮箱和密码：\n书源 → 书山聚合（原生）→ 配置书源"
     end
-    local hosts = Shushan:hostOrder(source)
+    -- 登录只走 https：这是唯一会把邮箱 + 密码 + PoW 一起发出去的请求。
+    local hosts = Shushan:secureHostOrder(source)
+    if #hosts == 0 then return nil, "没有可用的 https 节点，无法安全登录" end
     local errors = {}
     for index = 1, math.min(#hosts, 3) do
         local host = hosts[index]

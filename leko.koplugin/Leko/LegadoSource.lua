@@ -803,7 +803,14 @@ function LegadoSource:normalize(raw)
     local base_url = sourceNetworkBase(source_key)
     local name = raw.bookSourceName or raw.name or source_key or "未命名书源"
     local source = {
-        id = Util.hashId(source_key .. "\n" .. name),
+        -- id 只由 source_key 决定：早先是 hashId(key .. "\n" .. name)，社区书源
+        -- 包更新时改一下 bookSourceName（加日期、换分组名）就会算出新 id，
+        -- 于是同一 URL 出现两条源，而书架上的书还指向旧 id → 打开就报
+        -- 「书源不存在」，新 book id 还会让进度和章节缓存重来。
+        -- 已有安装继续沿用旧 id 由 Storage:migrateSourceIds 负责（启动时跑一次），
+        -- 这里只保证「新算出来的 id 不含名称」。
+        -- source_key 为空的极少数源退回名称：否则所有无名源会共用 hashId("")。
+        id = Util.hashId(source_key ~= "" and source_key or ("name:" .. tostring(name))),
         name = name,
         group = raw.bookSourceGroup or raw.group or "",
         source_key = source_key,

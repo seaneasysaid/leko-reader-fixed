@@ -159,6 +159,11 @@ function ThoughtPopupWidget:onShow()
 end
 
 function ThoughtPopupWidget:_reopen(opts)
+    -- 代际号：每次重开 +1。异步回调（二级回复续拉、配图下载）回到已关闭 /
+    -- 已换段的弹窗时，必须凭它认出来自己是上一代的事，否则会在已出栈的
+    -- widget 上重建控件树并 setDirty（屏幕上表现为别的窗口被刷成弹窗的残影）。
+    self._life_gen = (self._life_gen or 0) + 1
+    self._closed = false
     -- 同一段「继续加载」：内容只会在尾部变长，旧滚动位置依然有效，保留它
     -- （否则每点一次都被弹回顶部，得重新往下翻）。换了新一段则一律从第一页
     -- 看起，不继承上一个弹窗滚到一半的位置。
@@ -514,7 +519,11 @@ function ThoughtPopupWidget:_fetchReplies(item, cursor)
         return
     end
     local widget = self
+    -- 记账这一代：回调回来时如果弹窗已经关掉或已经换了段（_reopen），
+    -- 这次结果属于上一代，落到已出栈的控件树上会重建布局并 setDirty。
+    local life_gen = self._life_gen or 0
     local function done(ok, result, err)
+        if widget._closed or (widget._life_gen or 0) ~= life_gen then return end
         item.replies_loading = false
         if ok and type(result) == "table" and type(result.replies) == "table" then
             item.replies = item.replies or {}
@@ -657,6 +666,10 @@ function ThoughtPopupWidget:_buildLayout()
 end
 
 function ThoughtPopupWidget:onCloseWidget()
+    -- 先把「我已经关了」标出来：二级回复 / 配图回调都在这一代之后可能才到，
+    -- 它们靠 _closed / _life_gen 认出自己过期，不去动已经出栈的控件树。
+    self._closed = true
+    self._life_gen = (self._life_gen or 0) + 1
     -- 关窗即停下载队列：否则关掉后还会把这段的图全部在后台下完，每张还
     -- setDirty 一次已经不在窗口栈上的 widget。切段落走 _reopen 不靠关窗保活。
     self._img_gen = (self._img_gen or 0) + 1
@@ -677,6 +690,21 @@ function ThoughtPopupWidget:onCloseWidget()
         local callback = self.close_callback
         self.close_callback = nil
         callback(self.height)
+    end
+    -- 释放对 ReaderView 的强引用链：on_more / on_replies / para_nav / fetch_pic
+    -- 都是闭包，闭包里抓着整章 model、整本书、以及 ReaderView 本身。
+    -- ReviewPopup 的池子是模块级常驻的，不清这几个字段的话，即使关掉阅读器，
+    -- 弹窗 → 闭包 → ReaderView → book / 章节模型 依然被 _pool 提着不释放。
+    self.on_more = nil
+    self.on_replies = nil
+    self.para_nav = nil
+    self.fetch_pic = nil
+    self.pic_dir = nil
+    self.items = nil
+    if self._pages then
+        -- 直接松引用，不走 setContent：后者会按空内容重新排版一次（关窗路径上
+        -- 再排一遍毫无意义）。位图缓存由 ReviewPopup.cleanup 统一释放。
+        self._pages.items = nil
     end
 end
 

@@ -274,6 +274,10 @@ end
 local CHAPTER_PAGES_PER_TICK = 3
 local CHAPTER_PAGES_MAX = 4000
 
+-- 段评计数还在子进程里时，最多等多少轮（0.25s 一轮）。到上限必须给出结果
+-- （interactive 时提示 + on_ready(nil)），不能无限自我重排。
+local PARA_COUNTS_MAX_WAIT = 24
+
 local function chapterPageKey(position)
     position = position or {}
     return table.concat({
@@ -1280,6 +1284,26 @@ function ReaderView:_endParaWait()
 end
 
 --[[--
+收掉段评弹窗池。
+
+Leko/ReviewPopup 用模块级 `_pool` 复用弹窗（重开同一段不重建位图），这是
+功能需求；代价是弹窗连同它的回调闭包会一直活着 —— 闭包里抓着 ReaderView、
+book、整章 model 和段评位图。所以关阅读器时必须显式清，否则退出阅读后
+内存不降，Kindle 上就是「越读越卡、最后框架重启」。
+
+弹窗模块是懒加载的：这个会话从没开过段评时不要去 require 它
+（会把 freetype / xtext 拉进内存）。
+]]--
+function ReaderView:_cleanupParaPopup()
+    -- 只在模块已经被加载过时动手：这次会话从没开过段评的话，require 反而会把
+    -- freetype / xtext 拉进内存 —— 关个阅读器凭空多占几 MB。
+    local ReviewPopup = package.loaded["Leko/ReviewPopup"]
+    if type(ReviewPopup) ~= "table" then return false end
+    if type(ReviewPopup.cleanup) ~= "function" then return false end
+    return pcall(ReviewPopup.cleanup)
+end
+
+--[[--
 确保本章的段评计数就绪（章模型上没有就取一次）。
 
 interactive 为真表示用户主动触发（刚打开开关 / 点了「本页段评」），
@@ -1290,7 +1314,7 @@ interactive 为真表示用户主动触发（刚打开开关 / 点了「本页�
 请求失败、被前台任务挤掉、或读者已经翻走这一章时，它不会被调用
 （此时模型上是 nil，下一次进这一章会自动重试）。
 ]]--
-function ReaderView:ensureParaCounts(interactive, on_ready)
+function ReaderView:ensureParaCounts(interactive, on_ready, wait_attempt)
     if self.para_review_enabled ~= true then return end
     local page = self.page
     local model = page and page.chapter_model
@@ -1325,17 +1349,23 @@ function ReaderView:ensureParaCounts(interactive, on_ready)
         -- 只会让两批计数抢同一份缓存；但也不能直接 return —— 交互式调用方
         -- （「本页段评」列表）的 on_ready 会永远等不到。这里等它落地再判一次：
         -- 那时 _paraCountsFresh 已成立，直接回现成结果。
-        local attempts = (self._para_counts_wait or 0) + 1
-        if attempts > 24 then  -- 0.25s × 24 ≈ 6s 还没回：放弃，别无限排
-            self._para_counts_wait = nil
+        --
+        -- 计数**必须随递归传递**：早先把它存在 self._para_counts_wait 上，又在
+        -- 递归前清空，于是下一次进来又从 1 开始，`attempts > MAX_WAIT` 永远
+        -- 不成立 —— 4Hz 的定时器会一直自我重排，into the void（按钮像死键）。
+        local attempts = (tonumber(wait_attempt) or 0) + 1
+        if attempts > PARA_COUNTS_MAX_WAIT then
+            -- 0.25s × 24 ≈ 6s 还没回：放弃等待，把「这次没拿到」明确交代出去。
+            if interactive then
+                UIManager:show(Notification:new{ text = "段评计数还在获取中，稍后回本章再看" })
+            end
+            if on_ready then on_ready(nil) end
             return
         end
-        self._para_counts_wait = attempts
         UIManager:scheduleIn(0.25, function()
             if self._closing then return end
             if not (self.page and self.page.chapter_index == chapter_index) then return end
-            self._para_counts_wait = nil
-            self:ensureParaCounts(interactive, on_ready)
+            self:ensureParaCounts(interactive, on_ready, attempts)
         end)
         return
     end
@@ -1440,8 +1470,11 @@ function ReaderView:_applyParaCounts(model, counts, source)
         end
     end
     if dropped > 0 then
+        -- 成因是「服务端分段比本地多」（同一章两边的断段不同），不是本地算错，
+        -- 写清楚省得下次翻日志又去查一遍。
         logger.warn("Leko para review: dropped out-of-range pids", tostring(dropped),
-            "of", tostring(paragraph_count), "paragraphs")
+            "of", tostring(paragraph_count),
+            "paragraphs (服务端分段比本地多，越界项已丢弃)")
     end
     model.para_counts, model.para_counts_epoch = counts, ParaComments.hostKey(source)
     if self.page and self.page.chapter_model == model then
@@ -1554,6 +1587,21 @@ function ReaderView:showParaComments(paragraph_index, options)
         return
     end
 
+    --[[--
+    连点去重。
+
+    气泡命中直接进这里，而等待遮罩要 0.4s 之后才出现 —— 150ms 间隔的双击
+    完全挡不住。第二次调用会让 AsyncParaReview:start 把第一次的子进程
+    terminate 掉（"superseded"），服务端白跑一次 4–5 秒的请求，读者感知为
+    「点了没反应，还得再等一次」。
+
+    同一段（chapter + pid）已经有请求在飞时直接忽略；另外在主键上串一个
+    token，回调回来时确认没被换掉。
+    ]]--
+    local request_key = tostring(chapter_index) .. ":" .. tostring(pid) .. ":"
+        .. tostring(cursor or "")
+    if not cursor and self._para_open_inflight == request_key then return true end
+
     -- 富排版弹窗要用到 freetype / xtext：懒加载。失败了只影响这一个功能，
     -- 不该把整个阅读视图拖下水。
     local ok_popup, ReviewPopup = pcall(require, "Leko/ReviewPopup")
@@ -1571,8 +1619,10 @@ function ReaderView:showParaComments(paragraph_index, options)
 
     local token = {}
     self._para_request_token = token
+    if not cursor then self._para_open_inflight = request_key end
     self:_beginParaWait("正在获取段评…（点按取消）", token, function()
         self._para_request_token = nil
+        if self._para_open_inflight == request_key then self._para_open_inflight = nil end
         self:_endParaWait()
         AsyncParaReview:cancel("comments", "user")
         releaseMore()
@@ -1590,6 +1640,7 @@ function ReaderView:showParaComments(paragraph_index, options)
     }, function(ok, payload, err)
         if self._para_request_token ~= token then return end
         self._para_request_token = nil
+        if self._para_open_inflight == request_key then self._para_open_inflight = nil end
         self:_endParaWait()
         if self._closing then return end
         if not ok then
@@ -2182,6 +2233,13 @@ function ReaderView:applyStyleChange(callback)
     self.history = {}
     -- 排版变了：页表必然重排，顺手清掉「这版排不出来」的记忆，避免旧签名卡住。
     self._chapter_pages_failed_sig = nil
+    -- 字号 / 字重 / 字体变了：段评弹窗的 face 缓存里那套旧组合再也不会被用到
+    -- （key 含字号和字重），留着只是占 FreeType 的 ftsize。只在模块已经加载过
+    -- 时清：从没开过段评的会话不要为了改边距把 freetype/xtext 拉进来。
+    local FaceFactory = package.loaded["Leko/review_popup/face_factory"]
+    if type(FaceFactory) == "table" and type(FaceFactory.clearCache) == "function" then
+        pcall(FaceFactory.clearCache, FaceFactory)
+    end
     BookService:clearBookCache(self.book.id)
     local page, err = Paginator:makePage(self.book, self.page.start_position, self.style)
     self:consumeFontFallbackNotice()
@@ -2599,8 +2657,12 @@ function ReaderView:closeReaderNow()
     -- 否则它会盖在书架上，而点它已经没有阅读器可以取消了。
     self._para_request_token = nil
     self._para_counts_token = nil
+    self._para_open_inflight = nil
     self:_endParaWait()
     AsyncParaReview:release()
+    -- 弹窗池是模块级常驻的：不在这里清，池里的 widget（→ 回调闭包 → book /
+    -- 整章 model / 段评位图）会一路活到下一次开书。
+    self:_cleanupParaPopup()
     self:_cancelSwipeRefresh()
     if self._exit_dialog then UIManager:close(self._exit_dialog); self._exit_dialog = nil end
     for _, key in ipairs({ "_layout_page", "_device_page", "_status_dialog" }) do
@@ -2681,8 +2743,16 @@ function ReaderView:onClose()
     return self:requestExit()
 end
 function ReaderView:onCloseWidget()
+    -- 这条路径不走 closeReaderNow（宿主 closeAll / 插件热重载 / 别处直接
+    -- UIManager:close(reader)）。不置 _closing 的话：
+    --   * UIManager:nextTick 链会继续调 Paginator:makePage，为已销毁的视图
+    --     持续烧 CPU 并持有 book；
+    --   * 段评回调里的 _closing 判定全部失效。
+    -- 所以第一步就把它标上，和 closeReaderNow 保持同一套收摊语义。
+    self._closing = true
     self._para_request_token = nil
     self._para_counts_token = nil
+    self._para_counts_wait = nil
     -- 页脚时钟：关页必须停表，否则回调会在已销毁的视图上重绘。
     if self._clock_timer then
         UIManager:unschedule(self._clock_timer)
@@ -2690,7 +2760,22 @@ function ReaderView:onCloseWidget()
     end
     self:_endParaWait()
     AsyncParaReview:release()
+    self:_cleanupParaPopup()
     self:_cancelSwipeRefresh()
+
+    -- 分页构建状态：丢弃正在跑的页表，别让 nextTick 链继续为死视图分页。
+    self._chapter_page_build = nil
+    self._chapter_page_cache = nil
+    self._chapter_pages_failed_sig = nil
+
+    -- 预取 / 缓存：这两处都持有 book 与章节模型，视图没了就该一并放掉。
+    if self.book and self.book.id then
+        pcall(function() BookService:cancelPrefetch(self.book.id) end)
+        pcall(function() BookService:unobservePrefetch(self.book.id, self) end)
+        pcall(function() BookService:clearBookCache(self.book.id) end)
+        pcall(function() BookService:releaseRuntimeSource(self.book.id) end)
+    end
+
     if self.statistics_bridge then self.statistics_bridge:close() end
     self:onFlushSettings()
 end

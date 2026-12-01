@@ -210,6 +210,21 @@ local MAP = {
     ["天啊"] = "😲",     -- 😲
     ["打脸"] = "🤕",     -- 🤕
     ["福"] = "🧧",       -- 🧧
+    -- 2026-12-01 Kindle 实机日志采样（crash.log 12/01 18:51-18:52）补的 4 个码。
+    -- 这 4 个都是七猫「小黄豆」写法，之前落到「未收录」分支，读者看到的是
+    -- 方括号原文 `[沉默]` 而不是表情。
+    ["沉默"] = "😶",     -- 😶
+    ["好吃"] = "😋",     -- 😋
+    ["星星眼"] = "🤩",   -- 🤩
+    ["哭泣"] = "😭",     -- 😭
+}
+
+-- 不是表情、但会以 `[xxx]` 形式出现在段评正文里的标记（勋章 / 称号）。
+-- 这些应当原样留给读者，且**不按「未收录」记日志** —— 否则每次开段评都会刷一条
+-- 「未收录的段评表情码: [神评]」，把真正的缺码淹掉。
+-- 只收设备日志实证过的；再遇到就往这里加。
+local KEEP_TEXT = {
+    ["神评"] = true,   -- 七猫段评勋章，2026-12-01 设备日志实录
 }
 
 -- QQ 阅读 `[emot=default,<id>/]` 的 <id> → emoji。
@@ -294,6 +309,7 @@ function Emoticon.decode(s)
         s = s:gsub("%[小七[_:*]([^%[%]\r\n]-)%]", function(name)
             local emoji = MAP[name]
             if emoji then return emoji end
+            if KEEP_TEXT[name] then return "[" .. name .. "]" end
             note_unknown("小七:" .. name)
             return "[" .. name .. "]"
         end)
@@ -303,6 +319,7 @@ function Emoticon.decode(s)
         if not is_code_like(name) then return "[" .. name .. "]" end
         local emoji = MAP[name]
         if emoji then return emoji end
+        if KEEP_TEXT[name] then return "[" .. name .. "]" end
         note_unknown(name)
         return "[" .. name .. "]"
     end)

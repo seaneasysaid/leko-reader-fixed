@@ -3,12 +3,25 @@
 local Regex = {}
 
 local ffi_ok, ffi = pcall(require, "ffi")
+local ok_bit, bit = pcall(require, "bit")
 local pcre
 if ffi_ok then
     pcall(function()
         ffi.cdef[[
             typedef struct real_pcre pcre;
-            typedef struct pcre_extra pcre_extra;
+            /* PCRE 8.x pcre_extra：布局自 8.0 起未变。这里写全字段是为了能设
+               match_limit —— 只声明成 opaque 就没法给回溯量封顶，
+               一条 (a+)+$ 就能把单次 pcre_exec 跑成分钟级卡顿。 */
+            typedef struct pcre_extra {
+                unsigned long flags;
+                void *study_data;
+                unsigned long match_limit;
+                void *callout_data;
+                const unsigned char *tables;
+                unsigned long match_limit_recursion;
+                unsigned char **mark;
+                void *executable_jit;
+            } pcre_extra;
             pcre *pcre_compile(const char *pattern, int options,
                 const char **errptr, int *erroffset,
                 const unsigned char *tableptr);
@@ -23,6 +36,58 @@ if ffi_ok then
             if ok and lib then pcre = lib break end
         end
     end)
+end
+
+-- PCRE_EXTRA_* 位（PCRE1 / libpcre 的 pcre.h 权威值，2026-12-01 核对）：
+--   STUDY_DATA = 0x0001, MATCH_LIMIT = 0x0002, CALLOUT_DATA = 0x0004,
+--   TABLES = 0x0008, MATCH_LIMIT_RECURSION = 0x0010, MARK = 0x0020,
+--   EXECUTABLE_JIT = 0x0040
+-- 之前这里误写成 MATCH_LIMIT=0x0040 / RECURSION=0x0080：0x0040 其实是 JIT 位，
+-- 0x0080 在位表里根本不存在。flags 位没置，pcre_exec 压根不读 match_limit
+-- 字段 —— 回溯上限等于没设，(a+)+$ 照样能把 UI 线程卡死。
+-- 只置这两位，其余指针字段（study_data / callout_data / tables / mark / jit）
+-- 保持 nil —— 未置位的分支 pcre 不会访问。
+local PCRE_EXTRA_MATCH_LIMIT = 0x0002
+local PCRE_EXTRA_MATCH_LIMIT_RECURSION = 0x0010
+
+-- 单次匹配的回溯步数上限。正常书源规则几千步就够；灾难性回溯会在这里被
+-- 直接判成「不匹配」，而不是把 UI 线程卡死。
+local MATCH_LIMIT = 400000
+local MATCH_LIMIT_RECURSION = 200000
+
+-- pcre_extra 是 ABI 相关的结构体：64 位下 64 字节、32 位下 32 字节
+-- （8 个指针/整数槽）。对不上说明这台设备的 libpcre 与上面的声明不一致 ——
+-- 那种情况下不传 extra（退化成没有回溯上限，但不会写坏内存）。
+local extra_ok = false
+if pcre and ffi.sizeof and ffi.new then
+    local pointer_bits = 32
+    if ffi.abi and ffi.abi("64bit") then pointer_bits = 64 end
+    local expected = pointer_bits == 64 and 64 or 32
+    local ok, size = pcall(ffi.sizeof, "pcre_extra")
+    extra_ok = ok and size == expected
+end
+
+local match_extra
+if extra_ok then
+    local ok, extra = pcall(ffi.new, "pcre_extra")
+    if ok and extra then
+        match_extra = extra
+        match_extra.flags = PCRE_EXTRA_MATCH_LIMIT
+        match_extra.match_limit = MATCH_LIMIT
+    end
+end
+
+-- 单次匹配的回溯预算。正文越长允许的步数越多，但仍有上限：
+-- 目的不是精确，而是让 (a+)+$ 这类规则「匹配失败」而不是把 UI 线程卡死。
+local function extraFor(subject_len)
+    if not match_extra then return nil end
+    local len = tonumber(subject_len) or 0
+    if len < 0 then len = 0 end
+    if len > 2000000 then len = 2000000 end
+    match_extra.flags = PCRE_EXTRA_MATCH_LIMIT + PCRE_EXTRA_MATCH_LIMIT_RECURSION
+    match_extra.match_limit = MATCH_LIMIT + math.floor(len / 8)
+    match_extra.match_limit_recursion = MATCH_LIMIT_RECURSION
+    return match_extra
 end
 
 local OPT = {
@@ -125,7 +190,11 @@ end
 local function run(code, subject, start_offset)
     subject = tostring(subject or "")
     local ovec = ffi.new("int[?]", 96)
-    local rc = pcre.pcre_exec(code, nil, subject, #subject, start_offset or 0, 0, ovec, 96)
+    -- 传 extra 才有回溯上限：没有它，一条 (a+)+$ 就能让单次 pcre_exec 跑满
+    -- 数百万步（配合 findAll 就是分钟级卡顿）。
+    local rc = pcre.pcre_exec(code, extraFor(#subject), subject, #subject, start_offset or 0, 0, ovec, 96)
+    -- rc < 0 既包含「没有匹配」也包含「超出 match_limit」：都按不匹配处理，
+    -- 书源规则拿到的结果与「这条规则不命中」一致，界面不会僵住。
     if rc < 0 then return nil end
     -- rc==0 means the vector was too small; we still have the first 32 captures.
     local count = rc == 0 and 32 or rc

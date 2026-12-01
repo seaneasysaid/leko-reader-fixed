@@ -46,10 +46,16 @@ end
 local function chapterPath(book, index)
     local chapter = book.chapters and book.chapters[index]
     if not chapter then return nil end
-    local path = chapter.path or Storage:getChapterPath(book.id, index, chapter.id)
-    if lfs.attributes(path, "mode") == "file" then return path end
-    local deterministic = Storage:getChapterPath(book.id, index, chapter.id)
-    if lfs.attributes(deterministic, "mode") == "file" then
+    if chapter.path and lfs.attributes(chapter.path, "mode") == "file" then
+        return chapter.path
+    end
+    -- 新 64 位名 / 旧 32 位名都认：升级后已下载的章节不会在导出时被判成缺失。
+    local found, deterministic = Storage:findChapterPath(book.id, index, chapter.id)
+    if found then
+        chapter.path = found
+        return found
+    end
+    if deterministic and lfs.attributes(deterministic, "mode") == "file" then
         -- A source switch or an older summary may leave a stale chapter.path.
         -- Export always follows the deterministic cache file that was actually
         -- proven to exist on disk.

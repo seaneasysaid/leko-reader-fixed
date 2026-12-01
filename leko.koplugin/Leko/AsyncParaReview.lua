@@ -487,6 +487,18 @@ function AsyncParaReview:release()
     self:cancel("counts", "released")
     self:cancel("comments", "released")
     self:cancel("auth", "released")
+    -- 二级回复同样是前台道子进程（12 秒超时）。漏掉它意味着关掉阅读器之后
+    -- 还有一个子进程在跑：它会继续占着 ProcessBudget 的前台额度，下一次开书 /
+    -- 搜书就要排队，而它的回调还会去重建已经关闭的弹窗。
+    self:cancel("replies", "released")
+end
+
+--- 有没有任何一类任务在飞（诊断 / 收摊校验用）。
+function AsyncParaReview:anyRunning()
+    for _, kind in ipairs({ "counts", "comments", "auth", "replies" }) do
+        if self:isRunning(kind) then return true, kind end
+    end
+    return false
 end
 
 return AsyncParaReview

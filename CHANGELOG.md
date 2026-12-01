@@ -5,6 +5,79 @@
 > `0.17.24 → 0.16.0-fixed.3`。下方其余 0.17.x 条目是本次编号变更之前的内部迭代记录，
 > 保留原号以便与提交历史对照。
 
+## [0.16.0-fixed.6.7] - 2026-12-01（Kindle 实机日志回归）
+
+> 6.6 部署到 Kindle Voyage（KOReader v2026.07.2）跑了一轮，按 `crash.log` 的实际记录收口。
+> **无崩溃、无 traceback**；本版只动日志与段评表情表，不改任何数据格式，书源/书架/进度/已下载章节全部不受影响。
+
+### 🔍 实机日志核对（6.6 的验收证据）
+
+- **源 id 迁移确实在父进程跑了**：`Leko storage: migrated source ids 108 books rewritten 12` —— 迁移 108 个书源、改写 12 本书的 `source_id`。「迁移只在子进程跑、老用户永远不执行」这个担心不成立。
+- **11/28 的崩溃已消失**：旧版 6.5 每次打开「设备」页都抛 `DeviceControlView.lua:133: module 'G_reader_settings' not found`（3 次完整 traceback）。6.6 该处已改为直接用 KOReader 注入的全局单例，12/01 18:54 打开设备页无任何报错。
+- **书山请求仍全走 https**：日志只有 `node selected: v5.vossc.com`，没有明文节点被选中；新增的私网阻断、跨域重定向剥头、跨域 307/308 拒绝分支一次都没触发（`refusing private-network` / `refusing cross-origin` 计数均为 0），说明正常书源没有被误拦。
+- **段评弹窗分页**：2–34 条评论的弹窗耗时 4.5–27.7ms，`content_h` 最大 8557。
+- 12/01 全天只有 2 条 ERROR，都是既有的 `failed to register crengine font: FZSKBXKK.ttf`（设备字体文件问题，与插件无关，从 11/28 起每次启动都有）。
+
+### 🐞 修复
+
+- **段评表情码补表**（`Leko/Emoticon.lua`）：日志实录 4 个七猫「小黄豆」码落到未收录分支，读者看到的是方括号原文而不是表情 —— `[沉默]`→😶、`[好吃]`→😋、`[星星眼]`→🤩、`[哭泣]`→😭，已补进 MAP（表规模 166 → 170）。
+- **`[神评]` 归为勋章、不记日志**（`Leko/Emoticon.lua`）：新增 `KEEP_TEXT` 白名单。`[神评]` 是七猫段评勋章不是表情，应当原样保留；但它之前每开一次段评就打一条「未收录的段评表情码」，把真正缺的码淹掉。现在原样保留且不记日志（`[小七_神评]` 剥前缀后同样走这条）。
+
+### 🔧 日志降噪
+
+- **「quote 字段是对象，按字段解包」降到 `dbg`**（`Leko/ParaComments.lua`）：这是一次性诊断（每进程一次），写在 `info` 里在 `crash.log` 中长得像报错，翻日志时要去查它。
+- **`refreshed sing for 书名 ()` 的空括号**（`Leko/Shushan.lua`）：部分聚合源结果行只给 `sing`、`bookid` 为空，日志因此打成 `书名 ()`，看不出换到了哪个标识。现在空 `bookid` 改打 `sing:` + 前 8 位，两者都空打 `no-id`。
+- **越界段评 pid 的 warn 补上成因**（`Leko/ReaderView.lua`）：`dropped out-of-range pids N of M paragraphs` 的成因是「服务端分段比本地多」（同一章两边断段不同），不是本地算错。顺手复核了边界：`para_counts` 是 0 基（`Paginator.lua` 用 `paragraph_index - 1` 查表），`pid >= paragraph_count` 的裁剪正确，`pid == M-1` 的最后一段不会被误丢。
+
+## [0.16.0-fixed.6.6] - 2026-12-01（体检修复轮）
+
+> **本次按《Leko Reader 全插件体检报告 2026-12-01》逐条修复 P0/P1/P2，不升版本号、不新增功能。**
+> 书源、书架、阅读进度和已下载章节不受影响（章节文件换名有旧名回退，见 P2-2）。
+
+### 🐞 修复（P0）
+
+- **存储不再「先删后改名」**（`Leko/Util.lua`）：新增 `Util.replaceFile`，提交方式是「旧文件先改名成 .bak → 再 rename 临时文件」，失败时用 .bak 回滚。FAT 上 `os.rename` 不能覆盖已存在的名字，旧实现先 `os.remove(target)`，进程在两步之间被杀掉旧文件就没了。`Util.writeFile` 改为走它并支持 `options.keep_backup`（同时兼容第三参仍传 `true` 的旧调用）。
+- **关键文件都留 .bak**（`Leko/Storage.lua`）：新增 `_backupFile` / `_flushWithBackup`，settings / sources / source-health / source-overrides / book / progress / toc / 书源运行时全部改走带备份的 flush（同文件 5 分钟节流，避免每次保存写一倍闪存）。
+- **settings 损坏不再被空表覆盖**（`Leko/Storage.lua`）：`init` 先调 `_recoverCorruptSettings`。判定依据是「.bak 里还有 library」——全新安装既无主文件也无 .bak，建空表照旧；主文件读不出 library 而 .bak 有时，把坏文件改名成 `.corrupt-<时间戳>` 留档再从 .bak 恢复。这一条修的是「一次写坏就把整架书抹掉」。
+- **书山登录/鉴权只走 HTTPS**（`Leko/Shushan.lua`、`Leko/ShushanAuth.lua`）：新增 `isSecureHost` / `secureHostOrder`；`/api/login`、`/api/auth/login` 和所有带 `x-novel-token` 的请求只发往 https 节点。两个明文 IP 镜像保留，但只参与 `/api/site/public` 探测，且 `_rememberHost` 拒绝把它们记成首选节点；`checkNodes` 也不再选明文镜像当「已选用」。
+- **关阅读器收摊补全**（`AsyncParaReview`、`ReviewPopup`、`review_popup/widget.lua`、`ReaderView.lua`）：`AsyncParaReview:release()` 补 `cancel("replies")`（二级回复是 12s 的前台道子进程，之前漏掉）；`closeReaderNow` / `onCloseWidget` 调 `ReviewPopup.cleanup()`；`ReviewPopup.cleanup()` 与 widget 关窗时松掉 `on_more`/`on_replies`/`para_nav`/`fetch_pic`/`items`；二级回复回调与配图回调用 `_life_gen`/`_closed` 做代际校验，不再对已出栈的控件树重建布局并 setDirty。
+- **fallback face 缓存封顶**（`review_popup/face_factory.lua`）：新增 `MAX_FALLBACK_CACHE = 96` 与计数；`face_cache` 到顶清空时同步清 `fallback_cache`（之前只清前者，后者仍强引用一堆 ftsize）；`clearCache()` 一并重置计数。
+
+### 🐞 修复（P1）
+
+- **`onCloseWidget` 置 `_closing`**（`ReaderView.lua`）：宿主 `closeAll` / 插件热重载 / 别处直接 `UIManager:close(reader)` 不走 `closeReaderNow`，之前不置 `_closing`，`UIManager:nextTick` 链会继续为已销毁的视图调 `Paginator:makePage`。现在首行置位，并清分页构建状态、`BookService:cancelPrefetch`/`unobservePrefetch`/`clearBookCache`/`releaseRuntimeSource`。
+- **`ensureParaCounts` 的等待上限真正生效**（`ReaderView.lua`）：`attempts` 改为随递归传递（之前存在 `_para_counts_wait` 上、递归前又清空，`> 24` 永远不成立，4Hz 定时器无限自我重排、按钮像死键）。到上限时 interactive 提示 + `on_ready(nil)`。
+- **主线程整堆 GC 改分帧**（新增 `Leko/GcStep.lua`，改 `AsyncBookOperation.lua`、`CoverLoadController.lua`）：`collectgarbage("collect")` 换成 3–4 帧 `step`，收完再跑真正的活。Kindle 上整堆 GC 200–800ms 正好压在「读者刚点完等结果」那一刻。
+- **预取窗口变化不再杀正在跑的 worker**（`BookService.lua`）：只有当 worker 正在下的那一章已经移出新窗口、或 book 换了对象时才 cancel；否则摘掉回调留在 `state.inflight` 里让它下完（`_finish` 先原子提交文件再回调，所以文件一定落盘，下次出队 `isChapterDownloaded` 直接跳过），新一轮队列也不再重复派发同一章。
+- **段评气泡连点去重**（`ReaderView.lua`）：`showParaComments` 用 `chapter:pid:cursor` 做在飞标记，同一段已有请求时直接忽略。之前手抖双击会让第二次 `start` 把第一个子进程 terminate 掉（"superseded"），服务端白跑一次 4–5s。
+
+### 🔒 硬化（P2）
+
+- **书源 id 去名称化 + 一次性迁移**（`LegadoSource.lua`、`Storage.lua`、`AsyncSourceCatalog.lua`）：id 由 `hashId(key .. "\n" .. name)` 改为 `hashId(key)`，社区书源包改个 `bookSourceName` 不再算出新 id。新增 `Storage:migrateSourceIds()`（启动时在 `seedBuiltinSources` 之前跑，有版本号守着、幂等）：把旧 id 的源改挂到新 id，并同步改写书架 summary、book.lua、书源覆盖、健康记录和运行时文件（Cookie/令牌）。
+- **缓存键自校验 + 章节文件名 64 位**（`Util.lua`、`Storage.lua`、`BookService.lua`）：新增 `Util.hashId64`；`writeCache` 把 key 写进 payload，`readCache` 比对不上就丢弃重取（老条目没有 key 字段，按「可能是别的」处理）；章节文件名从 8 位换成 16 位哈希，并新增 `getLegacyChapterPath` + 读/判存两侧的旧名回退，已下载章节不会因为换名而作废。
+- **重定向剥敏感头**（`Http.lua`）：跨 origin 时按小写比对剥离 `cookie`/`authorization`/`proxy-authorization`/`x-novel-*` 等；307/308 携带 body 的跨 origin 重定向直接失败（登录表单不能重发到别人的服务器）。
+- **altcha cost 钳制 + 挂钟预算**（`ShushanAuth.lua`）：`cost` 钳到 `MAX_COST = 32`（实测是 1）；求解循环每 64 轮查一次 `SOLVE_BUDGET = 3` 秒预算，超时按失败返回。之前 cost 完全由服务端给，配合明文镜像可以让单次点击跑数亿次 SHA-256。
+- **PCRE 回溯上限**（`Regex.lua`）：`pcre_extra` 补全字段声明并设 `PCRE_EXTRA_MATCH_LIMIT`（0x0002）/ `MATCH_LIMIT_RECURSION`（0x0010），`pcre_exec` 不再传 `nil`；`sizeof(pcre_extra)` 与指针宽度不符时不传 extra（宁可没上限也不写坏内存）。一条 `(a+)+$` 现在只是不匹配，不再把 UI 线程卡死。
+- **私网阻断**（`Http.lua`）：`request` 与每一跳 redirect 都检查目标 host，`127./10./192.168./172.16-31./169.254./::1/localhost` 一律拒绝并返回 `refusing private-network request`；`allow_private_hosts = true` 可显式放行（手机导入自测用）。只做字面量判断，挡的是「导入一条规则就能打内网/本机」这种常见写法。
+- **`deleteBook` 空值防护**（`Storage.lua`）：新增 `isSafeSegment`，空串 / `.` / `..` / 含斜杠 / 含控制字符的 id 直接拒绝。之前 `deleteBook("")` 会把整个 `books/` 删掉（`joinPath` 跳过空段）。
+- **书源目录版本号不再硬编码**（`Storage.lua`）：`getSourceCatalogRecordsPath` 里写死的 `~= 4` 改为 `SOURCE_CATALOG_VERSION`（已是 6）。
+- **>512KB 书源记录不再静默消失**（`Storage.lua`）：超限的源记进 `_oversized_sources` 并 warn，不再「导入成功但列表里没有」。
+- **`imports/` 与 `review_pics/` 加裁剪**（`Storage.lua`）：新增 `pruneImportedBackups`（最近 12 份 / 24MB）与 `pruneReviewPics`（30 天 / 16MB），挂进 `pruneCaches` 的维护链，每次只删几份。
+
+### 🔧 清理
+
+- `face_factory.lua` 顶部「缓存策略与原版一致」的注释改成现状（原版没有上限，这里有 `MAX_FACE_CACHE` / `MAX_FALLBACK_CACHE`）。
+- `layout` 变化（`applyStyleChange`）时调 `FaceFactory:clearCache()`：字号/字重变了，旧组合的 face 再也不会被用到。之前 `clearCache()` 全仓库无调用点。
+- 删掉两个无调用方的死代码：`AsyncImageFetch:cancelAll()`（单任务取消走 worker 自己的 cancel 句柄）、`AsyncMaintenance:cancel()`（语义与 `_preempt` 不一致，且无人调用）。`ReaderView:isNightMode()` 保留并标注仅为兼容外部（恒返回 false）。
+- 超大文件拆分（LegadoSource/ReaderView/Storage/QuickJS/BookService）与 `Async*.lua` 公共 transport 抽取属于独立工程，本轮未做。
+
+### 验证
+
+- 116 个 Lua 文件语法全过（+1 个新模块 `GcStep.lua`）。
+- 桌面 fengari 真跑单测 6/6 过：`hashId64`（16 位、确定性、5000 条无碰撞）、`replaceFile`（首次/覆盖/保留 .bak/失败不动目标/回滚，按 FAT「rename 不覆盖」语义模拟）、`isSafeSegment`、`getChapterPath`+旧名回退+`getCachePath`、私网判定 12 例 + 私网请求被拒 + 显式放行、`migrateSourceIds`（迁移 + 书架改写 + 幂等）。
+- 结构自查 48 项 + 编码自查 17 文件全过（无 GBK 乱码、无错行）。
+- 未在 Kindle / Kobo 真机验证；未改版本号、未提交、未推送。
+
 ## [0.16.0-fixed.6.6] - 2026-11-30（小迭代）
 
 > **本次九项：设备控制与排版设置的交互修复、段评回复去重、字重刻度去死区，不升版本号、不新增功能。** 书源、书架、阅读进度和已下载章节不受影响。

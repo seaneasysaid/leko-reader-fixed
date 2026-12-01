@@ -159,8 +159,17 @@ function M.cleanup()
             UIManager:close(pooled)
         end)
         -- clear() frees the subtree; bitmaps are freed by _freeContentCaches.
-        pooled:clear()
-        pooled:_freeContentCaches()
+        -- 回调字段也要松：它们闭包抓着 ReaderView / book / 整章 model，
+        -- 而 _pool 是模块级常驻的，不松就等于关掉阅读器后还留着整本书。
+        pooled.on_more = nil
+        pooled.on_replies = nil
+        pooled.para_nav = nil
+        pooled.fetch_pic = nil
+        pooled.close_callback = nil
+        pooled.items = nil
+        if pooled._pages then pooled._pages.items = nil end
+        pcall(function() pooled:clear() end)
+        pcall(function() pooled:_freeContentCaches() end)
     end
     _pool = {}
 end

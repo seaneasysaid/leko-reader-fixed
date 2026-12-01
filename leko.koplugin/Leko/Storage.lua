@@ -1,6 +1,7 @@
 local DataStorage = require("datastorage")
 local LuaSettings = require("luasettings")
 local lfs = require("libs/libkoreader-lfs")
+local logger = require("logger")
 local rapidjson = require("rapidjson")
 local Util = require("Leko/Util")
 local BuiltinSources = require("Leko/BuiltinSources")
@@ -124,7 +125,7 @@ local function coverStateDiffers(left, right)
     return false
 end
 
-local function writeCoverState(path, book)
+local function writeCoverState(path, book, storage)
     if not path or type(book) ~= "table" then return false end
     local settings = LuaSettings:open(path)
     local data = settings.data or {}
@@ -137,7 +138,12 @@ local function writeCoverState(path, book)
     end
     if changed then
         settings.data = data
-        settings:flush()
+        -- book.lua 是书的元数据本体：写到一半掉电就整本打不开。走带备份的 flush。
+        if storage and type(storage._flushWithBackup) == "function" then
+            storage:_flushWithBackup(settings, path)
+        else
+            settings:flush()
+        end
     end
     return changed
 end
@@ -212,6 +218,127 @@ Storage.TOC_FORMAT = 4 -- bump to invalidate cached TOCs when chapter descriptor
 -- v3 strips the runtime-only chapter fields (_raw_url duplicate, _request_base_url)
 -- on write; v2 caches still load because the fields are rehydrated from `url`.
 
+--[[--
+把即将被覆盖的关键文件留一份 .bak。
+
+闪存上写入不是原子的：`os.rename` 在 FAT 上不能覆盖已存在的名字，旧实现是
+「先 os.remove(target) 再 rename」，进程在两步之间被杀掉，旧文件就没了。而
+LuaSettings 读不出内容时返回的是空表 —— 没有 .bak 就再也拿不回来。
+这里做节流备份：同一文件 5 分钟内只备份一次，避免每次保存都把闪存写一倍。
+]]--
+local BACKUP_INTERVAL = 5 * 60
+
+function Storage:_backupFile(path, force)
+    if type(path) ~= "string" or path == "" then return false end
+    if lfs.attributes(path, "mode") ~= "file" then return false end
+    local now = os.time()
+    self._backup_stamps = self._backup_stamps or {}
+    local last = tonumber(self._backup_stamps[path])
+    if not force and last and now - last < BACKUP_INTERVAL then return false end
+    local source = Util.readFile(path)
+    if not source or source == "" then return false end
+    local ok = Util.writeFile(path .. ".bak", source)
+    if ok then self._backup_stamps[path] = now end
+    return ok
+end
+
+--[[--
+带备份的 flush。
+
+LuaSettings:flush 是「打开目标文件直接重写」，写到一半掉电就只剩半截 Lua，
+下次 open 出来的就是空表。所以凡是「丢了就再也回不来」的文件（settings /
+sources / book / progress / 书源运行时）落盘前先留一份 .bak。
+]]--
+function Storage:_flushWithBackup(settings, path)
+    if settings == nil then return false end
+    if path then pcall(self._backupFile, self, path) end
+    local ok, err = pcall(settings.flush, settings)
+    if not ok then
+        logger.warn("Leko storage: flush failed for", tostring(path), tostring(err))
+        return false
+    end
+    return true
+end
+
+function Storage:getSettingsPath()
+    return self.settings_path or Util.joinPath(self.root_dir, "settings.lua")
+end
+
+--[[--
+主 settings 损坏时不要用空表覆盖回去。
+
+判定依据只能是「.bak 里还有 library」：全新安装的 settings.lua 既不存在也没有
+.bak，那种情况建空表是对的；而「主文件读出来没有 library、.bak 里却有」只可能
+是主文件被写坏了。此时把坏文件改名留档，再从 .bak 恢复。
+]]--
+function Storage:_recoverCorruptSettings()
+    local path = self:getSettingsPath()
+    local backup = path .. ".bak"
+    if lfs.attributes(path, "mode") ~= "file" then return false end
+    if self._settings and self._settings:has("library") then return false end
+    if lfs.attributes(backup, "mode") ~= "file" then return false end
+    local ok, restored = pcall(function()
+        local settings = LuaSettings:open(backup)
+        return settings:has("library") and settings.data or nil
+    end)
+    if not ok or type(restored) ~= "table" then return false end
+    -- 坏文件不删：原始字节留在 .corrupt-<时间戳> 里，可能还能人工救。
+    local stamp = os.date("%Y%m%d-%H%M%S")
+    local corrupt_path = string.format("%s.corrupt-%s", path, tostring(stamp))
+    if not os.rename(path, corrupt_path) then
+        logger.warn("Leko storage: cannot archive corrupt settings, keeping as-is")
+        return false
+    end
+    if not Util.replaceFile(backup, path, { keep_backup = true }) then
+        os.rename(corrupt_path, path)
+        return false
+    end
+    self._settings = LuaSettings:open(path)
+    self._corrupt_settings_path = corrupt_path
+    logger.warn("Leko storage: settings.lua unreadable, restored from .bak; corrupt copy kept at",
+        corrupt_path)
+    return true
+end
+
+--- 把读不出来的文件改名留档，返回归档路径。
+function Storage:_archiveCorruptFile(path)
+    if type(path) ~= "string" or path == "" then return nil end
+    if lfs.attributes(path, "mode") ~= "file" then return nil end
+    local corrupt_path = string.format("%s.corrupt-%s", path,
+        tostring(os.date("%Y%m%d-%H%M%S")))
+    if os.rename(path, corrupt_path) then return corrupt_path end
+    return nil
+end
+
+--[[--
+通用 .bak 恢复：主文件读不出来、而 .bak 还能通过 validate 时，归档坏文件再换回。
+
+book.lua / progress.lua / sources.lua 之前只写 .bak 不消费，坏了仍然按空表继续，
+等于备份白写。这里把判定交给调用方，避免每种文件各写一套恢复逻辑。
+]]--
+function Storage:_restoreBackupFile(path, validate)
+    if type(path) ~= "string" or path == "" then return false end
+    if type(validate) ~= "function" then return false end
+    if lfs.attributes(path, "mode") ~= "file" then return false end
+    local backup = path .. ".bak"
+    if lfs.attributes(backup, "mode") ~= "file" then return false end
+    local ok, current = pcall(function() return LuaSettings:open(path).data end)
+    if ok and type(current) == "table" and validate(current) then return false end
+    local backup_ok, backup_data = pcall(function() return LuaSettings:open(backup).data end)
+    if not backup_ok or type(backup_data) ~= "table" or not validate(backup_data) then
+        return false
+    end
+    local corrupt_path = self:_archiveCorruptFile(path)
+    if not corrupt_path then return false end
+    if not Util.replaceFile(backup, path, { keep_backup = true }) then
+        os.rename(corrupt_path, path)
+        return false
+    end
+    logger.warn("Leko storage: restored from .bak", tostring(path),
+        "corrupt copy kept at", tostring(corrupt_path))
+    return true
+end
+
 function Storage:init()
     Util.mkdirp(self.root_dir)
     self.settings_path = self.settings_path or Util.joinPath(self.root_dir, "settings.lua")
@@ -219,6 +346,9 @@ function Storage:init()
     self.source_health_path = self.source_health_path or Util.joinPath(self.root_dir, "source-health.lua")
     self.source_overrides_path = self.source_overrides_path or Util.joinPath(self.root_dir, "source-overrides.lua")
     if not self._settings then self._settings = LuaSettings:open(self.settings_path) end
+    -- 主 settings 读不出来、而 .bak 里还有书架时，先把坏文件留档再恢复，
+    -- 决不能用空表覆盖回去（那等于把整架书一次性删掉）。
+    pcall(self._recoverCorruptSettings, self)
     Util.mkdirp(self:getBooksDir())
     Util.mkdirp(self:getCoversDir())
     Util.mkdirp(self:getImportsDir())
@@ -235,8 +365,18 @@ function Storage:init()
         Util.mkdirp(self:getCacheDir(kind))
     end
     Util.mkdirp(self:getLogsDir())
-    if not self._source_health_settings then self._source_health_settings = LuaSettings:open(self.source_health_path) end
-    if not self._source_override_settings then self._source_override_settings = LuaSettings:open(self.source_overrides_path) end
+    if not self._source_health_settings then
+        self:_restoreBackupFile(self.source_health_path, function(data)
+            return type(data) == "table" and type(data.health) == "table"
+        end)
+        self._source_health_settings = LuaSettings:open(self.source_health_path)
+    end
+    if not self._source_override_settings then
+        self:_restoreBackupFile(self.source_overrides_path, function(data)
+            return type(data) == "table" and type(data.overrides) == "table"
+        end)
+        self._source_override_settings = LuaSettings:open(self.source_overrides_path)
+    end
 
     local main_dirty, override_dirty = false, false
     if not self._settings:has("library") then
@@ -246,7 +386,7 @@ function Storage:init()
 
     if not self._source_health_settings:has("health") then
         self._source_health_settings:saveSetting("health", {})
-        self._source_health_settings:flush()
+        self:_flushWithBackup(self._source_health_settings, self.source_health_path)
     end
     if not self._source_override_settings:has("overrides") then
         self._source_override_settings:saveSetting("overrides", {})
@@ -258,8 +398,15 @@ function Storage:init()
         self._settings:saveSetting("reader_style", self:getDefaultReaderStyle())
         main_dirty = true
     end
-    if override_dirty then self._source_override_settings:flush() end
-    if main_dirty then self._settings:flush() end
+    if override_dirty then self:_flushWithBackup(self._source_override_settings, self.source_overrides_path) end
+    if main_dirty then self:_flushWithBackup(self._settings, self.settings_path) end
+    -- 书源 id 迁移必须在父进程启动阶段完成：AsyncSourceCatalog:ensure() 在
+    -- catalog 已就绪时直接返回，根本不会进子进程。放这里还能保证后续 UI
+    -- 读到的 _settings/_source_settings 已经是迁移后的新 id。
+    local migrated, migrate_err = pcall(self.migrateSourceIds, self)
+    if not migrated then
+        logger.warn("Leko storage: source id migration failed", tostring(migrate_err))
+    end
     return self
 end
 
@@ -270,10 +417,17 @@ end
 
 function Storage:getSourceSettings()
     if not self._source_settings then
-        self._source_settings = LuaSettings:open(self.source_settings_path)
+        local path = self.source_settings_path
+        -- sources.lua 坏掉时不能直接写空表覆盖：先尝试 .bak，仍不行才归档坏文件。
+        self:_restoreBackupFile(path, function(data)
+            return type(data) == "table" and type(data.sources) == "table"
+        end)
+        self._source_settings = LuaSettings:open(path)
         if not self._source_settings:has("sources") then
+            self:_archiveCorruptFile(path)
+            self._source_settings = LuaSettings:open(path)
             self._source_settings:saveSetting("sources", {})
-            self._source_settings:flush()
+            self:_flushWithBackup(self._source_settings, path)
         end
     end
     return self._source_settings
@@ -288,7 +442,7 @@ function Storage:getSourceHealthSettings()
         self._source_health_settings = LuaSettings:open(self.source_health_path)
         if not self._source_health_settings:has("health") then
             self._source_health_settings:saveSetting("health", {})
-            self._source_health_settings:flush()
+            self:_flushWithBackup(self._source_health_settings, self.source_health_path)
         end
     end
     return self._source_health_settings
@@ -352,7 +506,7 @@ function Storage:flushSourceHealth(force)
     if not force and not self._source_health_dirty then return true end
     local settings = self:getSourceHealthSettings()
     settings:saveSetting("health", self:_ensureSourceHealthCache())
-    settings:flush()
+    self:_flushWithBackup(settings, self.source_health_path)
     self._source_health_dirty = false
     return true
 end
@@ -376,7 +530,7 @@ function Storage:getSourceOverrideSettings()
         self._source_override_settings = LuaSettings:open(self.source_overrides_path)
         if not self._source_override_settings:has("overrides") then
             self._source_override_settings:saveSetting("overrides", {})
-            self._source_override_settings:flush()
+            self:_flushWithBackup(self._source_override_settings, self.source_overrides_path)
         end
     end
     return self._source_override_settings
@@ -417,7 +571,7 @@ function Storage:setSourceOverride(source_id, patch)
     current.updated_at = os.time()
     overrides[source_id] = current
     settings:saveSetting("overrides", overrides)
-    settings:flush()
+    self:_flushWithBackup(settings, self.source_overrides_path)
     return true
 end
 
@@ -459,7 +613,7 @@ function Storage:setExportDirectory(mode, custom_path)
     end
     local settings = self:getSettings()
     settings:saveSetting("export_directory", { mode = mode, path = custom_path })
-    settings:flush()
+    self:_flushWithBackup(settings, self.settings_path)
     return true
 end
 
@@ -607,6 +761,10 @@ function Storage:rebuildSourceCatalog()
     local records_file, open_err = io.open(temp_path, "wb")
     if not records_file then return nil, "无法创建书源记录文件：" .. tostring(open_err) end
     local written = 0
+    -- 超过 MAX_SOURCE_RECORD_BYTES 的源之前是**静默**跳过的：不进 records、不进
+    -- summaries、也不报错，表现为「导入成功但列表里根本没有」。现在至少记下来，
+    -- 由 UI 侧提示；记录里含整份 js_lib 的大书源并不罕见。
+    local oversized = {}
     for source_id, source in pairs(sources) do
         if type(source) == "table" then
             source.id = source.id or source_id
@@ -618,9 +776,20 @@ function Storage:rebuildSourceCatalog()
                     records_file:write(encoded, "\n")
                     summaries[#summaries + 1] = sourceSummary(resolved, offset, #encoded)
                     written = written + 1
+                elseif encoded_ok and type(encoded) == "string" then
+                    oversized[#oversized + 1] = {
+                        id = tostring(source.id),
+                        name = tostring(source.name or source.id),
+                        bytes = #encoded,
+                    }
                 end
             end
         end
+    end
+    self._oversized_sources = oversized
+    if #oversized > 0 then
+        logger.warn("Leko storage: " .. tostring(#oversized)
+            .. " source record(s) exceed the per-record limit and are hidden from the list")
     end
     records_file:flush()
     records_file:close()
@@ -643,8 +812,12 @@ function Storage:rebuildSourceCatalog()
         source_compatibility_version = compatibility_version,
         builtin_sources_version = builtin_sources_version,
         sources = summaries,
+        -- 超限被隐藏的书源随目录一起持久化，父进程才能读到并提示用户。
+        oversized_sources = oversized,
     }
-    settings:flush()
+    -- 目录是重建得出来的派生物：写坏了下一次 ensure 会重新扫描全量书源，
+    -- 所以这里不做 .bak；LuaSettings:flush 仍是直写，接受这个代价。
+    self:_flushWithBackup(settings, nil)
     self._source_catalog_cache = settings.data
     self._source_catalog_map = buildSourceCatalogMap(settings.data)
     if previous and previous ~= records_name then
@@ -720,7 +893,9 @@ function Storage:getSourceCatalogRecordsPath()
         if not attr or attr.mode ~= "file" then return nil, "书源列表尚未准备好" end
         if (tonumber(attr.size or 0) or 0) > MAX_SOURCE_CATALOG_BYTES then return nil, "书源列表数据异常过大" end
         local ok, data = pcall(function() return LuaSettings:open(path).data end)
-        if not ok or type(data) ~= "table" or tonumber(data.version or 0) ~= 4 then
+        -- 这里原本硬编码 4，而 SOURCE_CATALOG_VERSION 已经是 6：任何新调用先走
+        -- 这条路径都会直接报「书源列表数据损坏」。改用同一个常量。
+        if not ok or type(data) ~= "table" or tonumber(data.version or 0) ~= SOURCE_CATALOG_VERSION then
             return nil, "书源列表数据损坏"
         end
         self._source_catalog_cache = data
@@ -755,12 +930,25 @@ function Storage:readSourceRecord(records_path, offset, length, source_id, hydra
     return source
 end
 
+--- 被单条记录上限挡住、没进书源列表的源（目录重建时持久化的）。
+function Storage:getOversizedSources()
+    local catalog = self._source_catalog_cache
+    if type(catalog) ~= "table" then
+        if not self:isSourceCatalogReady() then return {} end
+        catalog = self._source_catalog_cache
+    end
+    if type(catalog) == "table" and type(catalog.oversized_sources) == "table" then
+        return catalog.oversized_sources
+    end
+    return {}
+end
+
 function Storage:saveSourceIndex(source)
     if not source or not source.id then return false end
     Util.mkdirp(self:getSourceIndexDir())
     local settings = LuaSettings:open(self:getSourceIndexPath(source.id))
     settings.data = source
-    settings:flush()
+    self:_flushWithBackup(settings, self:getSourceIndexPath(source.id))
     return true
 end
 
@@ -778,13 +966,18 @@ function Storage:getLogsDir()
     return Util.joinPath(self.root_dir, "logs")
 end
 
+-- 64 位键：32 位 FNV 在上万条缓存时会出现生日碰撞，撞了就「A 书响应返给 B 书」。
+-- 缓存本身可再生，换键只意味着旧条目失效，没有迁移成本。
 function Storage:getCachePath(kind, key)
-    return Util.joinPath(self:getCacheDir(kind), Util.hashId(tostring(key or "")) .. ".json")
+    return Util.joinPath(self:getCacheDir(kind), Util.hashId64(tostring(key or "")) .. ".json")
 end
 
 function Storage:writeCache(kind, key, value)
     local ok, payload = pcall(rapidjson.encode, {
         created_at = os.time(),
+        -- 把 key 自己写进 payload：读的时候能自校验。撞键 / 半个文件被别的键
+        -- 覆盖，都能在读侧发现，而不是静默返回错内容。
+        key = tostring(key or ""),
         value = value,
     })
     if not ok then return false, payload end
@@ -799,6 +992,12 @@ function Storage:readCache(kind, key, ttl_seconds)
     if not ok or type(payload) ~= "table" then
         -- A truncated or partially written entry can never decode again, so
         -- drop it instead of re-reading the same broken file on every open.
+        pcall(os.remove, path)
+        return nil
+    end
+    -- 自校验：payload 里记的 key 必须和这次请求一致。老条目没有 key 字段，
+    -- 按「可能是别的东西」处理 —— 丢掉重取，比返回错内容便宜得多。
+    if payload.key == nil or tostring(payload.key) ~= tostring(key or "") then
         pcall(os.remove, path)
         return nil
     end
@@ -884,6 +1083,113 @@ local PRUNE_LIMITS = {
 
 local PRUNE_ORDER = { "http", "search", "bookinfo", "toc", "source-js", "tmp" }
 
+--[[--
+段评配图缓存（cache/review_pics/<book_id>/）的裁剪。
+
+每张图一个文件、按书分目录，之前完全没有上限：PRUNE_LIMITS 只覆盖 cache/* 的
+6 个 kind，这个目录从来没人管，读得越久图越多。这里按修改时间从旧到新删，
+不整目录删 —— 那样会把正在读的那本书的配图一起清掉，弹窗下次又得重下。
+]]--
+function Storage:pruneReviewPics(options)
+    options = options or {}
+    local root = self:getCacheDir("review_pics")
+    if lfs.attributes(root, "mode") ~= "directory" then return 0, 0 end
+    local max_remove = math.max(1, tonumber(options.max_remove or 8) or 8)
+    local max_bytes = tonumber(options.max_bytes or (16 * 1024 * 1024)) or (16 * 1024 * 1024)
+    local now_time = os.time()
+    local max_age = tonumber(options.max_age or (30 * 24 * 60 * 60)) or (30 * 24 * 60 * 60)
+    local items, total, removed, freed = {}, 0, 0, 0
+    for book_dir in lfs.dir(root) do
+        if book_dir ~= "." and book_dir ~= ".." then
+            local dir = Util.joinPath(root, book_dir)
+            if lfs.attributes(dir, "mode") == "directory" then
+                for name in lfs.dir(dir) do
+                    if name ~= "." and name ~= ".." then
+                        local path = Util.joinPath(dir, name)
+                        local attr = lfs.attributes(path)
+                        if attr and attr.mode == "file" then
+                            local size = tonumber(attr.size or 0) or 0
+                            local modified = tonumber(attr.modification or 0) or 0
+                            if removed < max_remove and now_time - modified > max_age then
+                                if os.remove(path) then
+                                    removed = removed + 1
+                                    freed = freed + size
+                                end
+                            else
+                                total = total + size
+                                items[#items + 1] = { path = path, size = size, modified = modified }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(items, function(a, b) return a.modified < b.modified end)
+    while total > max_bytes and removed < max_remove do
+        local item = table.remove(items, 1)
+        if not item then break end
+        total = math.max(0, total - item.size)
+        if os.remove(item.path) then
+            removed = removed + 1
+            freed = freed + item.size
+        end
+    end
+    return removed, freed
+end
+
+--[[--
+书源导入备份（sources/imported/）的裁剪。
+
+每次导入都写一份 `<名字>-<时间戳>.json`，之前没有任何上限：长期使用会把存储
+吃满，而设备上的可用空间正是 Kindle 最容易出事的地方。策略是「最近 N 份 +
+总字节」双上限，按修改时间从旧到新删；只动本模块自己写的 .json。
+]]--
+local IMPORT_BACKUP_LIMITS = {
+    max_files = 12,
+    max_bytes = 24 * 1024 * 1024,
+    max_remove = 4,
+}
+
+function Storage:pruneImportedBackups(options)
+    options = options or {}
+    local dir = self:getImportedSourcesDir()
+    if lfs.attributes(dir, "mode") ~= "directory" then return 0, 0 end
+    local limit_files = tonumber(options.max_files or IMPORT_BACKUP_LIMITS.max_files)
+        or IMPORT_BACKUP_LIMITS.max_files
+    local limit_bytes = tonumber(options.max_bytes or IMPORT_BACKUP_LIMITS.max_bytes)
+        or IMPORT_BACKUP_LIMITS.max_bytes
+    local max_remove = math.max(1, tonumber(options.max_remove or IMPORT_BACKUP_LIMITS.max_remove)
+        or IMPORT_BACKUP_LIMITS.max_remove)
+    local items, total = {}, 0
+    for name in lfs.dir(dir) do
+        if name ~= "." and name ~= ".." and name:lower():match("%.json$") then
+            local path = Util.joinPath(dir, name)
+            local attr = lfs.attributes(path)
+            if attr and attr.mode == "file" then
+                local size = tonumber(attr.size or 0) or 0
+                total = total + size
+                items[#items + 1] = {
+                    path = path, size = size,
+                    modified = tonumber(attr.modification or 0) or 0,
+                }
+            end
+        end
+    end
+    table.sort(items, function(left, right) return left.modified < right.modified end)
+    local removed, freed = 0, 0
+    while (#items > limit_files or total > limit_bytes) and removed < max_remove do
+        local item = table.remove(items, 1)
+        if not item then break end
+        total = math.max(0, total - item.size)
+        if os.remove(item.path) then
+            removed = removed + 1
+            freed = freed + item.size
+        end
+    end
+    return removed, freed
+end
+
 function Storage:pruneCaches(options)
     options = options or {}
     local removed, freed = 0, 0
@@ -897,6 +1203,23 @@ function Storage:pruneCaches(options)
         local kind_removed, kind_freed = self:pruneCacheKind(kind, limits)
         removed = removed + kind_removed
         freed = freed + kind_freed
+    end
+    -- imports/ 备份与段评配图同样会无限增长，一起挂在这条维护链里裁剪。
+    if removed < max_remove then
+        local ok, backup_removed, backup_freed = pcall(self.pruneImportedBackups, self,
+            { max_remove = math.min(4, max_remove - removed) })
+        if ok then
+            removed = removed + (tonumber(backup_removed) or 0)
+            freed = freed + (tonumber(backup_freed) or 0)
+        end
+    end
+    if removed < max_remove then
+        local ok, pic_removed, pic_freed = pcall(self.pruneReviewPics, self,
+            { max_remove = math.min(8, max_remove - removed) })
+        if ok then
+            removed = removed + (tonumber(pic_removed) or 0)
+            freed = freed + (tonumber(pic_freed) or 0)
+        end
     end
     return removed, freed
 end
@@ -1147,7 +1470,7 @@ function Storage:saveCachedStorageStats(stats)
     if changed then
         local settings = self:getSettings()
         settings:saveSetting("storage_stats_cache", normalized)
-        settings:flush()
+        self:_flushWithBackup(settings, self:getSettingsPath())
     end
     return true
 end
@@ -1156,7 +1479,7 @@ function Storage:clearCachedStorageStats()
     self._storage_stats_cache = nil
     local settings = self:getSettings()
     settings:delSetting("storage_stats_cache")
-    settings:flush()
+    self:_flushWithBackup(settings, self:getSettingsPath())
 end
 
 function Storage:backupImportedSources(raw, original_name)
@@ -1327,14 +1650,42 @@ function Storage:getChapterDir(book_id)
     return Util.joinPath(self:getBookDir(book_id), "chapters")
 end
 
+--[[--
+章节文件名。
+
+有 chapter_id 时用 64 位哈希：32 位只有约 43 亿个值，2000+ 章的书里撞键概率
+已经不能忽略，撞了的后果是「翻到 A 章看到 B 章正文」这种静默错误。
+没有 id 时退回序号命名（%06d），那本身就是唯一键。
+]]--
 function Storage:getChapterPath(book_id, chapter_index, chapter_id)
     local filename
     if chapter_id ~= nil and tostring(chapter_id) ~= "" then
-        filename = Util.hashId(tostring(chapter_id)) .. ".txt"
+        filename = Util.hashId64(tostring(chapter_id)) .. ".txt"
     else
         filename = string.format("%06d.txt", chapter_index)
     end
     return Util.joinPath(self:getChapterDir(book_id), filename)
+end
+
+--- 旧版（32 位哈希）章节文件名。只用于「已有下载不要丢」：换名后如果只认新
+--- 名字，用户已下载的几千章会全变成「需要重新下载」，旧文件又没人删。
+function Storage:getLegacyChapterPath(book_id, chapter_index, chapter_id)
+    if chapter_id == nil or tostring(chapter_id) == "" then
+        return self:getChapterPath(book_id, chapter_index, chapter_id)
+    end
+    return Util.joinPath(self:getChapterDir(book_id), Util.hashId(tostring(chapter_id)) .. ".txt")
+end
+
+--- 实际存在的章节文件：优先新 64 位名，再退回旧 32 位名。
+--- @return string|nil 存在的路径, string 新命名路径
+function Storage:findChapterPath(book_id, chapter_index, chapter_id)
+    local current = self:getChapterPath(book_id, chapter_index, chapter_id)
+    if lfs.attributes(current, "mode") == "file" then return current, current end
+    local legacy = self:getLegacyChapterPath(book_id, chapter_index, chapter_id)
+    if legacy ~= current and lfs.attributes(legacy, "mode") == "file" then
+        return legacy, current
+    end
+    return nil, current
 end
 
 function Storage:getDefaultReaderStyle()
@@ -1417,21 +1768,21 @@ function Storage:getReaderStyle()
         style.title_margin_bottom = self:getDefaultReaderStyle().title_margin_bottom
         style.layout_version = READER_LAYOUT_VERSION
         self:getSettings():saveSetting("reader_style", style)
-        self:getSettings():flush()
+        self:_flushWithBackup(self:getSettings(), self.settings_path)
     end
     return style
 end
 
 function Storage:saveReaderStyle(style)
     self:getSettings():saveSetting("reader_style", style)
-    self:getSettings():flush()
+    self:_flushWithBackup(self:getSettings(), self.settings_path)
 end
 
 -- 「保存为默认排版」用的独立快照。reader_style 是正在用的排版，每次调滑块
 -- 都会被 applyStyleChange 覆盖，不能当默认；这里单独存一份，恢复时读它。
 function Storage:saveDefaultReaderStyle(style)
     self:getSettings():saveSetting("default_reader_style", style)
-    self:getSettings():flush()
+    self:_flushWithBackup(self:getSettings(), self.settings_path)
 end
 
 -- 返回用户保存过的默认排版；没保存过返回 nil，调用方回退出厂默认。
@@ -1455,24 +1806,28 @@ function Storage:saveBookProgress(book)
         char = position.char,
         last_read_at = tonumber(book.last_read_at or os.time()) or os.time(),
     }
-    progress_settings:flush()
+    self:_flushWithBackup(progress_settings, self:getBookProgressPath(book.id))
     return true
+end
+
+local function validProgressData(data)
+    if type(data) ~= "table" then return false end
+    local position = data.position
+    if type(position) ~= "table" then position = data end
+    return position.chapter ~= nil or position.chapter_index ~= nil
+        or position.paragraph ~= nil or position.paragraph_index ~= nil
+        or position.char ~= nil or position.char_index ~= nil
 end
 
 function Storage:loadBookProgress(book_id)
     local path = self:getBookProgressPath(book_id)
     if lfs.attributes(path, "mode") ~= "file" then return nil end
+    self:_restoreBackupFile(path, validProgressData)
     local settings = LuaSettings:open(path)
     local data = settings.data
-    if type(data) ~= "table" then return nil end
+    if not validProgressData(data) then return nil end
     local raw_position = data.position
     if type(raw_position) ~= "table" then raw_position = data end
-    if type(raw_position) ~= "table"
-            or (raw_position.chapter == nil and raw_position.chapter_index == nil
-                and raw_position.paragraph == nil and raw_position.paragraph_index == nil
-                and raw_position.char == nil and raw_position.char_index == nil) then
-        return nil
-    end
     local position = {
         chapter = raw_position.chapter or raw_position.chapter_index,
         chapter_id = raw_position.chapter_id or raw_position.chapterId,
@@ -1542,7 +1897,7 @@ function Storage:saveBookToc(book)
         -- mismatches on load.
         toc_format = self.TOC_FORMAT,
     }
-    settings:flush()
+    self:_flushWithBackup(settings, self:getBookTocPath(book.id))
     book.chapter_count = #chapters
     book.toc_ready = #chapters > 0
     book._toc_dirty = false
@@ -1563,7 +1918,7 @@ function Storage:saveBookProfileToc(book_id, profile_key, chapters)
     Util.mkdirp(self:getBookProfileTocDir(book_id))
     local settings = LuaSettings:open(self:getBookProfileTocPath(book_id, profile_key))
     settings.data = { chapters = stripTocTransients(chapters), updated_at = os.time(), toc_format = self.TOC_FORMAT }
-    settings:flush()
+    self:_flushWithBackup(settings, self:getBookProfileTocPath(book_id, profile_key))
     return true
 end
 
@@ -1594,7 +1949,7 @@ function Storage:listBooks()
                 -- The shelf summary is newer (most commonly a deliberate
                 -- clear). Keep the book metadata from resurrecting that old
                 -- cover on the next restart.
-                writeCoverState(metadata_path, item)
+                writeCoverState(metadata_path, item, self)
             end
         end
         local progress = item.id and self:loadBookProgress(item.id) or nil
@@ -1610,7 +1965,7 @@ function Storage:listBooks()
     end
     if repaired_summary then
         settings:saveSetting("library", library)
-        settings:flush()
+        self:_flushWithBackup(settings, self:getSettingsPath())
     end
     table.sort(books, function(a, b)
         local a_time = tonumber(a.last_read_at or a.updated_at or 0)
@@ -1666,7 +2021,7 @@ function Storage:saveBookSummary(book)
     local library = settings:readSetting("library") or {}
     library[book.id] = self:makeBookSummary(book)
     settings:saveSetting("library", library)
-    settings:flush()
+    self:_flushWithBackup(settings, self:getSettingsPath())
 end
 
 function Storage:isInLibrary(book_id)
@@ -1688,7 +2043,7 @@ function Storage:removeBookFromLibrary(book_id, keep_files)
     local library = settings:readSetting("library") or {}
     library[book_id] = nil
     settings:saveSetting("library", library)
-    settings:flush()
+    self:_flushWithBackup(settings, self:getSettingsPath())
     if keep_files then
         local book = self:loadBook(book_id)
         if book then
@@ -1765,7 +2120,7 @@ function Storage:saveBook(book, options)
 
     local book_settings = LuaSettings:open(self:getBookSettingsPath(book.id))
     book_settings.data = payload
-    book_settings:flush()
+    self:_flushWithBackup(book_settings, self:getBookSettingsPath(book.id))
     if options.save_progress ~= false then self:saveBookProgress(book) end
     if not options.skip_summary and (options.force_summary or (book.in_library ~= false and book.not_shelf ~= true)) then
         book.in_library = true
@@ -1779,6 +2134,10 @@ function Storage:loadBook(book_id, options)
     options = options or {}
     local path = self:getBookSettingsPath(book_id)
     if lfs.attributes(path, "mode") ~= "file" then return nil, "book metadata not found" end
+    -- book.lua 写坏时先试 .bak；没有可用备份才按损坏处理，绝不把空表当书。
+    self:_restoreBackupFile(path, function(data)
+        return type(data) == "table" and data.id ~= nil
+    end)
     local settings = LuaSettings:open(path)
     local book = settings.data or {}
     if not book.id then return nil, "invalid book metadata" end
@@ -1791,7 +2150,7 @@ function Storage:loadBook(book_id, options)
         if summary_is_authoritative then
             -- The summary was newer. Repair book.lua so future content/source
             -- saves cannot reintroduce the stale cover state.
-            writeCoverState(path, book)
+            writeCoverState(path, book, self)
         elseif coverStateDiffers(summary, book) then
             -- book.lua was newer. Repair the shelf row before any UI rebuild.
             pcall(self.saveBookSummary, self, book)
@@ -1819,14 +2178,33 @@ function Storage:loadBook(book_id, options)
     return book
 end
 
+--[[--
+把 id 当路径段用之前先过一遍。
+
+deleteBook("") 会把整个 books/ 删掉：Util.joinPath 会跳过空段，
+joinPath("…/books", "") 直接返回 "…/books" 本身，removeTree 于是搬走了整个书库。
+调用方目前都传有效 id，但这种「一行空值抹掉全部数据」的入口不该靠调用方自觉。
+]]--
+local function isSafeSegment(value)
+    if type(value) ~= "string" and type(value) ~= "number" then return false end
+    local text = tostring(value)
+    if text == "" or text == "." or text == ".." then return false end
+    if text:find("[/\\]") then return false end
+    if text:find("%c") then return false end
+    return true
+end
+
+Storage.isSafeSegment = isSafeSegment
+
 function Storage:deleteBook(book_id)
+    if not isSafeSegment(book_id) then return false, "invalid book id" end
     local book = self:loadBook(book_id)
     self:clearInlineBookResponse(book_id)
     local settings = self:getSettings()
     local library = settings:readSetting("library") or {}
     library[book_id] = nil
     settings:saveSetting("library", library)
-    settings:flush()
+    self:_flushWithBackup(settings, self:getSettingsPath())
     if book and book.cover_path then os.remove(book.cover_path) end
     return Util.removeTree(self:getBookDir(book_id))
 end
@@ -1940,6 +2318,15 @@ function Storage:loadChapter(book, chapter_index)
     if not chapter then return nil, "chapter not found" end
     local path = chapter.path or self:getChapterPath(book.id, chapter_index, chapter.id)
     local content, err = Util.readFile(path)
+    if not content then
+        -- 旧版用 32 位哈希命名章节文件，升级后新名字那头是空的。退回旧名找一次：
+        -- 找到就读出来，用户已下载的几千章不至于一次性「消失」。
+        local legacy = self:getLegacyChapterPath(book.id, chapter_index, chapter.id)
+        if legacy ~= path then
+            content = Util.readFile(legacy)
+            if content then chapter.path = legacy end
+        end
+    end
     if not content then return nil, err end
     return Util.normalizeText(content)
 end
@@ -2066,7 +2453,7 @@ function Storage:refreshSourceCompatibility(force)
     end
     settings:saveSetting("sources", sources)
     settings:saveSetting("source_compatibility_version", Version.compatibility_version or 6)
-    settings:flush()
+    self:_flushWithBackup(settings, self.source_settings_path)
     self:invalidateSourceCatalog()
     return changed
 end
@@ -2098,7 +2485,8 @@ function Storage:saveSourceRuntime(source)
     local settings = LuaSettings:open(self:getSourceRuntimePath(source.id))
     payload.updated_at = os.time()
     settings.data = payload
-    settings:flush()
+    -- 运行时文件存 Cookie / 变量 / 书山令牌：写坏了等于掉登录态。
+    self:_flushWithBackup(settings, self:getSourceRuntimePath(source.id))
     self._runtime_source_signatures[source_id] = signature
     return true
 end
@@ -2132,6 +2520,181 @@ function Storage:getSource(source_id)
     return self:hydrateSourceRuntime(source)
 end
 
+--[[--
+书源 id 去名称化的一次性迁移。
+
+LegadoSource:normalize 的 id 从 hashId(key .. "\n" .. name) 改成了 hashId(key)。
+已装过旧版的设备上，settings 里的源、书架 book.source_id、书源覆盖/健康记录、
+运行时文件全挂在旧 id 下；不迁移就会出现「重新导入后同一 URL 两条源，旧书打开
+报书源不存在」。
+
+只在启动时跑一次（有版本号守着），逐个源判断：id 只由 source_key 决定，所以
+「旧 id ≠ hashId(key)」就是需要迁移的源。任何一步失败都保持原样 —— 宁可多一条
+重复源，也不能让书架上的书打不开。
+]]--
+local SOURCE_ID_MIGRATION_KEY = "source_id_migration_version"
+local SOURCE_ID_MIGRATION_VERSION = 1
+
+function Storage:migrateSourceIds()
+    local settings = self:getSourceSettings()
+    local now_version = tonumber(settings:readSetting(SOURCE_ID_MIGRATION_KEY) or 0) or 0
+    if now_version >= SOURCE_ID_MIGRATION_VERSION then return 0, 0 end
+
+    local sources = settings:readSetting("sources") or {}
+    local remapped = {}
+    local moved = 0
+
+    -- 先收集再改：直接 pairs(sources) 里边遍历边增删，Lua 的 next 行为未定义。
+    local tasks = {}
+    for old_id, source in pairs(sources) do
+        if type(source) == "table" then
+            local key = tostring(source.source_key or source.base_url or "")
+            local name = tostring(source.name or "")
+            local new_id
+            if key ~= "" then
+                new_id = Util.hashId(key)
+            elseif name ~= "" then
+                -- 与 LegadoSource:normalize 的空 key 回退保持一致。
+                new_id = Util.hashId("name:" .. name)
+            end
+            if new_id and tostring(old_id) ~= new_id then
+                tasks[#tasks + 1] = {
+                    old_id = tostring(old_id), new_id = new_id, source = source,
+                }
+            end
+        end
+    end
+
+    for _, task in ipairs(tasks) do
+        local old_id, new_id, source = task.old_id, task.new_id, task.source
+        local existing = sources[new_id]
+        if existing == nil then
+            source.id = new_id
+            sources[new_id] = source
+            sources[old_id] = nil
+            remapped[old_id] = new_id
+            moved = moved + 1
+        elseif existing ~= source then
+            -- 新 id 已经存在（欢迎书重播 / 用户先导入了新版）：不能直接放弃，
+            -- 否则旧书仍指向 old_id。保留新条目为主，把旧条目的用户偏好并过去。
+            if source.enabled == false then existing.enabled = false end
+            for _, field in ipairs({ "cookies", "variables", "login_header", "login_info" }) do
+                if existing[field] == nil and source[field] ~= nil then
+                    existing[field] = source[field]
+                end
+            end
+            existing.id = new_id
+            sources[old_id] = nil
+            remapped[old_id] = new_id
+            moved = moved + 1
+        end
+    end
+
+    if moved == 0 then
+        settings:saveSetting(SOURCE_ID_MIGRATION_KEY, SOURCE_ID_MIGRATION_VERSION)
+        self:_flushWithBackup(settings, self.source_settings_path)
+        return 0, 0
+    end
+
+    -- 1) 书架：summary 与 book.lua 两处都要改，否则某侧还是旧 id 就打不开。
+    local main_settings = self:getSettings()
+    local library = main_settings:readSetting("library")
+    if type(library) ~= "table" then library = {} end
+    local rewritten = 0
+    for book_id, summary in pairs(library) do
+        local target = remapped[tostring(summary.source_id or "")]
+        if target then
+            summary.source_id = target
+            local book = self:loadBook(book_id)
+            if type(book) == "table" then
+                -- summary 有旧 id、book.lua 可能已经是新的；两边都按 remapped 收敛。
+                local book_target = remapped[tostring(book.source_id or "")]
+                if book_target then
+                    book.source_id = book_target
+                    pcall(function()
+                        self:saveBook(book, { skip_summary = true, save_toc = false,
+                            save_progress = false })
+                    end)
+                    rewritten = rewritten + 1
+                end
+            end
+        end
+    end
+    main_settings:saveSetting("library", library)
+    self:_flushWithBackup(main_settings, self.settings_path)
+
+    -- 2) 书源覆盖（启用/禁用/删除标记）。两边都有时合并，旧值只补空缺。
+    local overrides = self:listSourceOverrides()
+    local override_changed = false
+    for old_id, new_id in pairs(remapped) do
+        local old_override = overrides[old_id]
+        if type(old_override) == "table" then
+            local new_override = overrides[new_id]
+            if type(new_override) ~= "table" then
+                overrides[new_id] = old_override
+            else
+                for key, value in pairs(old_override) do
+                    if new_override[key] == nil then new_override[key] = value end
+                end
+            end
+            overrides[old_id] = nil
+            override_changed = true
+        end
+    end
+    if override_changed then
+        local override_settings = self:getSourceOverrideSettings()
+        override_settings:saveSetting("overrides", overrides)
+        self:_flushWithBackup(override_settings, self.source_overrides_path)
+    end
+
+    -- 3) 健康记录。
+    local health = self:_ensureSourceHealthCache()
+    local health_changed = false
+    for old_id, new_id in pairs(remapped) do
+        local old_health = health[old_id]
+        if type(old_health) == "table" then
+            local new_health = health[new_id]
+            if type(new_health) ~= "table" then
+                health[new_id] = old_health
+            else
+                for key, value in pairs(old_health) do
+                    if new_health[key] == nil then new_health[key] = value end
+                end
+            end
+            health[old_id] = nil
+            health_changed = true
+        end
+    end
+    if health_changed then self._source_health_dirty = true end
+
+    -- 4) 运行时文件（Cookie / 变量 / 登录态）：文件名是 hashId(source_id)。
+    -- 只有新文件确实写成功才删旧的；新文件已存在时保留旧的，宁可多一个孤儿，
+    -- 也不能把登录态删掉。
+    for old_id, new_id in pairs(remapped) do
+        local old_path = self:getSourceRuntimePath(old_id)
+        local new_path = self:getSourceRuntimePath(new_id)
+        if lfs.attributes(old_path, "mode") == "file" then
+            if lfs.attributes(new_path, "mode") == "file" then
+                -- 新文件已存在：保留它，旧文件留给后续人工/维护清理。
+            else
+                local raw = Util.readFile(old_path)
+                if raw then
+                    local ok = Util.writeFile(new_path, raw)
+                    if ok then os.remove(old_path) end
+                end
+            end
+        end
+    end
+
+    settings:saveSetting("sources", sources)
+    settings:saveSetting(SOURCE_ID_MIGRATION_KEY, SOURCE_ID_MIGRATION_VERSION)
+    self:_flushWithBackup(settings, self.source_settings_path)
+    self:invalidateSourceCatalog()
+    logger.info("Leko storage: migrated source ids", tostring(moved),
+        "books rewritten", tostring(rewritten))
+    return moved, rewritten
+end
+
 function Storage:saveSources(source_list)
     local settings = self:getSourceSettings()
     local sources = settings:readSetting("sources") or {}
@@ -2144,7 +2707,7 @@ function Storage:saveSources(source_list)
     end
     settings:saveSetting("sources", sources)
     settings:saveSetting("source_compatibility_version", Version.compatibility_version or 6)
-    settings:flush()
+    self:_flushWithBackup(settings, self.source_settings_path)
     self:invalidateSourceCatalog()
     local overrides = self:listSourceOverrides()
     local changed = false
@@ -2158,7 +2721,7 @@ function Storage:saveSources(source_list)
     if changed then
         local override_settings = self:getSourceOverrideSettings()
         override_settings:saveSetting("overrides", overrides)
-        override_settings:flush()
+        self:_flushWithBackup(override_settings, self.source_overrides_path)
     end
     return #(source_list or {})
 end
@@ -2227,7 +2790,7 @@ function Storage:seedBuiltinSources(force)
     if added > 0 or current_version ~= tonumber(BuiltinSources.version or 0) then
         settings:saveSetting("sources", sources)
         settings:saveSetting("builtin_sources_version", BuiltinSources.version)
-        settings:flush()
+        self:_flushWithBackup(settings, self.source_settings_path)
         self:invalidateSourceCatalog()
     end
     return added, #(BuiltinSources.sources or {})
@@ -2239,7 +2802,7 @@ end
 
 function Storage:setLastImportPath(path)
     self:getSettings():saveSetting("last_import_path", path)
-    self:getSettings():flush()
+    self:_flushWithBackup(self:getSettings(), self.settings_path)
 end
 
 function Storage:seedDemoBook(force)
@@ -2270,7 +2833,7 @@ function Storage:seedDemoBook(force)
     for index, chapter in ipairs(WelcomeGuide.chapters) do self:saveChapter(book, index, chapter.text) end
     settings:makeTrue("demo_seeded")
     settings:saveSetting("welcome_guide_version", WelcomeGuide.version)
-    settings:flush()
+    self:_flushWithBackup(settings, self.settings_path)
     return true
 end
 

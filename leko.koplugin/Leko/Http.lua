@@ -177,8 +177,7 @@ function Http:_requestOnce(options)
     local method = tostring(options.method or "GET"):upper()
     local target_url = normalizeUrl(assert(options.url, "request url required"))
     local body = tostring(options.body or "")
-    local chunks = {}
-    local headers = mergeHeaders({
+    local chunks = {}    local headers = mergeHeaders({
         ["user-agent"] = options.user_agent or self.default_user_agent,
         ["accept"] = options.accept or "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         ["accept-encoding"] = options.accept_encoding
@@ -258,12 +257,96 @@ function Http:_requestOnce(options)
     }, nil, code, target_url
 end
 
+--[[--
+跨 origin 重定向时必须剥掉的请求头。
+
+302/307 只更新 URL、把头原样带过去的话，站点 Cookie、Authorization、
+x-novel-token 就跟着跳到了第三方（书源、镜像、中间人都能返回 Location）。
+307/308 还会把 POST body（登录表单）重发到新地址，那更没道理。
+]]--
+local SENSITIVE_REDIRECT_HEADERS = {
+    cookie = true,
+    ["set-cookie"] = true,
+    authorization = true,
+    ["proxy-authorization"] = true,
+    ["www-authenticate"] = true,
+    ["x-novel-token"] = true,
+    ["x-novel-public"] = true,
+    ["x-novel-deviceid"] = true,
+    ["x-novel-timestamap"] = true,
+}
+
+local function requestOrigin(url)
+    local parsed = socket_url.parse(tostring(url or "")) or {}
+    local scheme = tostring(parsed.scheme or ""):lower()
+    local host = tostring(parsed.host or ""):lower()
+    if host == "" then return nil end
+    -- 端口算进 origin：同主机不同端口在浏览器语义里也是另一个 origin。
+    local port = tostring(parsed.port or "")
+    if port == "" then port = scheme == "https" and "443" or "80" end
+    -- 明文降级也算换 origin：https 的凭据不能跟着跳到 http 上。
+    return scheme .. "://" .. host .. ":" .. port
+end
+
+--[[--
+书源规则能请求任意地址，其中包括内网与本机。
+
+导入一条规则就能 `GET http://192.168.1.1/...` 或 `http://127.0.0.1:8080`：
+在局域网里这是拿去探测路由器/其他设备的手段，在设备本机上就是打自己的
+WebDAV、KOReader 的手机导入服务。正常书源没有一个会指向私网，所以默认阻断，
+只给显式的 `allow_private_hosts = true`（手机导入服务自测用）开口子。
+
+只做字面量判断：域名解析到私网地址这种情况这里看不见（LuaSocket 不暴露
+解析结果），所以这是「挡掉常见写法」，不是完整 SSRF 防护。
+]]--
+local PRIVATE_HOST_PATTERNS = {
+    "^127%.",
+    "^0%.",
+    "^10%.",
+    "^192%.168%.",
+    "^169%.254%.",
+    "^172%.1[6-9]%.",
+    "^172%.2%d%.",
+    "^172%.3[01]%.",
+}
+
+local function isPrivateHost(host)
+    host = tostring(host or ""):lower()
+    if host == "" then return false end
+    if host == "localhost" or host == "localhost.localdomain" then return true end
+    -- IPv6 字面量（socket.url 会把 [::1] 的方括号去掉）。
+    if host == "::1" or host == "::" then return true end
+    -- 只匹配 IPv6 文本里的 fc00::/7 前缀，不能写成裸 "^fc"/"^fd"：
+    -- 那会把 fcdn.com 这类正常域名也封掉。
+    if host:match("^fe80:") or host:match("^fc[0-9a-f][0-9a-f]:")
+            or host:match("^fd[0-9a-f][0-9a-f]:") then
+        return true
+    end
+    for _, pattern in ipairs(PRIVATE_HOST_PATTERNS) do
+        if host:match(pattern) then return true end
+    end
+    return false
+end
+
+function Http:isPrivateUrl(value)
+    local parsed = socket_url.parse(tostring(value or "")) or {}
+    return isPrivateHost(parsed.host)
+end
+
 function Http:request(options)
     options = copyTable(options or {})
     options.headers = copyTable(options.headers)
     local retries = tonumber(options.retries)
     if retries == nil then retries = 1 end
     local attempt = 0
+
+    -- 私网阻断放在重试环之外：一次也不该发出去。redirect 的每一跳在环里
+    -- 另有一次检查（见下方）。手机导入服务那种确实要打本机的调用方显式传
+    -- allow_private_hosts = true。
+    if options.allow_private_hosts ~= true and isPrivateHost(
+            ((socket_url.parse(tostring(options.url or "")) or {}).host)) then
+        return nil, "refusing private-network request"
+    end
 
     while true do
         local response, err, code, target_url = self:_requestOnce(options)
@@ -272,9 +355,40 @@ function Http:request(options)
                     and options.follow_redirects ~= false then
                 local redirects = tonumber(options.redirects) or 0
                 if redirects >= (tonumber(options.max_redirects) or 5) then return nil, "too many redirects" end
-                options.url = self:absolute(target_url, response.headers.location)
+                local next_url = self:absolute(target_url, response.headers.location)
+                -- 重定向也是进来路，私网检查要跟着每一跳走：公网地址 302 到
+                -- 127.0.0.1 / 192.168.x.x 同样是 SSRF。
+                if options.allow_private_hosts ~= true and isPrivateHost(
+                        ((socket_url.parse(tostring(next_url or "")) or {}).host)) then
+                    return nil, "refusing redirect to private-network host"
+                end
+                local method_upper = tostring(options.method or "GET"):upper()
+                local cross_origin = requestOrigin(next_url) ~= requestOrigin(target_url)
+                -- 307/308 会保留方法与 body。跨 origin 时把 POST body（登录表单、
+                -- 书源查询）重发到别人的服务器，没有任何正当场景，直接失败。
+                if cross_origin and (response.code == 307 or response.code == 308)
+                        and method_upper ~= "GET" and method_upper ~= "HEAD" then
+                    return nil, "refusing cross-origin " .. tostring(response.code)
+                        .. " redirect with body"
+                end
+                if cross_origin then
+                    -- 换 origin 就别再带凭据：Cookie / Authorization / 书山令牌
+                    -- 跟着 302 发给第三方是实打实的泄露路径。
+                    -- 调用方写的头大小写不定（Cookie / cookie / X-Novel-Token），
+                    -- 所以先收一遍键名再按小写比对，不能只按表里的写法删。
+                    local stripped = {}
+                    for name in pairs(options.headers or {}) do
+                        stripped[#stripped + 1] = name
+                    end
+                    for _, name in ipairs(stripped) do
+                        if SENSITIVE_REDIRECT_HEADERS[tostring(name):lower()] then
+                            options.headers[name] = nil
+                        end
+                    end
+                end
+                options.url = next_url
                 options.redirects = redirects + 1
-                if response.code == 303 or ((response.code == 301 or response.code == 302) and tostring(options.method or "GET"):upper() == "POST") then
+                if response.code == 303 or ((response.code == 301 or response.code == 302) and method_upper == "POST") then
                     options.method, options.body = "GET", ""
                     options.headers["content-length"] = nil
                     options.headers["content-type"] = nil

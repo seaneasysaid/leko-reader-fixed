@@ -204,14 +204,6 @@ function AsyncImageFetch:fetch(url, path, callback)
     return worker
 end
 
-function AsyncImageFetch:cancelAll()
-    for worker in pairs(workers) do
-        worker.cancelled = true
-        if worker.pid and not worker.finished then pcall(ffiutil.terminateSubProcess, worker.pid) end
-        closePipe(worker)
-        releaseBudget(worker)
-    end
-    workers = {}
-end
-
+-- 曾经有一个 cancelAll()：全仓库无调用方，已移除。
+-- 单个任务的取消走 start() 返回的 worker 自己的 cancel 句柄。
 return AsyncImageFetch

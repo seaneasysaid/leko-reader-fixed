@@ -148,6 +148,10 @@ function AsyncSourceCatalog:_spawn(budget_ticket)
     local pid, result_fd_or_err = ffiutil.runInSubProcess(function(_, write_fd)
         local payload = { ok = false }
         local ok, err = xpcall(function()
+            -- 书源 id 去名称化的一次性迁移：必须在 seedBuiltinSources 之前跑，
+            -- 否则内置源会以新 id 再插一条，同一 URL 两条源（旧书还指着旧 id）。
+            -- 幂等（有版本号守着），跑过一次之后是空操作。
+            pcall(Storage.migrateSourceIds, Storage)
             -- Compatibility refresh and builtin seeding can parse the full source
             -- pack. Keep that work out of the UI process and do it only when the
             -- compact catalog actually needs rebuilding.
@@ -158,6 +162,8 @@ function AsyncSourceCatalog:_spawn(budget_ticket)
             payload.ok = true
             payload.count = count
             payload.indexed = indexed_or_err
+            -- 让父进程知道有几条源因单条记录上限被隐藏；UI 不接也不会静默丢。
+            payload.oversized = #(Storage:getOversizedSources() or {})
             pcall(Storage.releaseSourceSettings, Storage)
             pcall(Storage.releaseSourceOverrideSettings, Storage)
         end, debug.traceback)

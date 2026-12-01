@@ -702,7 +702,9 @@ local _quote_object_logged = false
 local function sanitizeParaText(value)
     if type(value) == "table" and not _quote_object_logged then
         _quote_object_logged = true
-        logger.info("Leko para review: quote 字段是对象，按字段解包")
+        -- dbg 而不是 info：这是一次性诊断（每个进程只打一遍），写在 info 里会
+        -- 在 crash.log 里长得像报错，翻日志时要去查它。
+        logger.dbg("Leko para review: quote 字段是对象，按字段解包")
     end
     local body = trim(unwrapText(value))
     -- 旧版本/旧缓存里被 tostring 过的对象残留：一律当「没有原文」，

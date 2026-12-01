@@ -298,6 +298,24 @@ function Shushan:setLoginInfo(source, patch)
     return saved ~= false
 end
 
+-- 2026-12-01: 明文 HTTP 镜像（两个裸 IP）只保留给 /api/site/public 探测用。
+-- 账号密码（/api/login、/api/auth/login）和 x-novel-token 一律只走 https，
+-- 否则一次慢节点切换就会把凭据和长期令牌明文过网。
+function Shushan:isSecureHost(host)
+    return tostring(host or ""):lower():match("^https://") ~= nil
+end
+
+-- 只含 https 节点的 hostOrder。探测/自检仍用完整列表（见 checkNodes / probe），
+-- 因为明文镜像本来就是为了「看清哪台快」才留着的。
+function Shushan:secureHostOrder(source)
+    local hosts = self:hostOrder(source)
+    local secure = {}
+    for index = 1, #hosts do
+        if self:isSecureHost(hosts[index]) then secure[#secure + 1] = hosts[index] end
+    end
+    return secure
+end
+
 function Shushan:hostLabel(host)
     local label = text(host):gsub("^https?://", "")
     return label:gsub("/+$", "")
@@ -373,6 +391,9 @@ end
 function Shushan:_rememberHost(source, host)
     host = text(host):gsub("/+$", "")
     if host == "" then return end
+    -- 明文镜像不允许成为「首选节点」：它一旦插队，带 token 的请求就会先落到
+    -- 它身上。探测阶段仍然会用它（那是它唯一还站得住脚的用途）。
+    if not self:isSecureHost(host) then return end
     local previous = text(self._preferred)
     self._preferred = host
     if previous ~= host then
@@ -457,7 +478,9 @@ end
 function Shushan:requestJson(source, spec, validate, options)
     options = options or {}
     local api_key = options.api_key or self:apiKey(source)
-    local hosts = self:hostOrder(source)
+    -- 带 token 的请求只在 https 节点上发：明文镜像会把它连同签名头一起裸奔。
+    local hosts = self:secureHostOrder(source)
+    if #hosts == 0 then return nil, "没有可用的 https 节点" end
     local limit = tonumber(options.max_hosts) or #hosts
     local errors, tried, refreshed = {}, 0, false
 
@@ -569,7 +592,9 @@ function Shushan:login(source, options)
         return false, "请先填写邮箱和密码：\n书源 → 书山聚合（原生）→ 配置书源"
     end
 
-    local hosts = self:hostOrder(source)
+    -- 登录只走 https：密码表单和返回的长期令牌都不能明文过网。
+    local hosts = self:secureHostOrder(source)
+    if #hosts == 0 then return false, "没有可用的 https 节点，无法安全登录" end
     local limit = math.min(#hosts, tonumber(options.max_hosts) or 3)
     local errors = {}
 
@@ -775,8 +800,15 @@ function Shushan:resolveDetail(source, detail)
         return nil
     end
     if key ~= "" then fresh_sing_cache[key] = { values = values, at = now_seconds() } end
+    -- 有些聚合源的结果行只给 sing、bookid 是空的，直接打就成了「书名 ()」，
+    -- 看不出到底换到了哪个标识。空 bookid 时改打 sing 前缀。
+    local fresh_id = trim(values.bookid)
+    if fresh_id == "" then
+        local sing = trim(values.sing)
+        fresh_id = sing ~= "" and ("sing:" .. sing:sub(1, 8)) or "no-id"
+    end
     logger.info(string.format("[LekoShushan] refreshed sing for %s (%s)",
-        trim(values.name), trim(values.bookid)))
+        trim(values.name), fresh_id))
     return values
 end
 
@@ -1191,9 +1223,12 @@ function Shushan:checkNodes(source)
         })
         local elapsed = math.floor((now_seconds() - started) * 1000 + 0.5)
         local ok = self:detectionOk(response)
+        local secure = self:isSecureHost(host)
         if ok then
-            lines[#lines + 1] = string.format("✅ %s  %d ms", self:hostLabel(host), elapsed)
-            if not best_ms or elapsed < best_ms then
+            lines[#lines + 1] = string.format("✅ %s  %d ms%s", self:hostLabel(host), elapsed,
+                secure and "" or "（明文，仅探测）")
+            -- 明文镜像就算最快也不能被选成首选节点：它只用于探活。
+            if secure and (not best_ms or elapsed < best_ms) then
                 best, best_ms = host, elapsed
             end
         else
@@ -1209,7 +1244,7 @@ function Shushan:checkNodes(source)
         lines[#lines + 1] = "已选用：" .. self:hostLabel(best)
     else
         lines[#lines + 1] = ""
-        lines[#lines + 1] = "所有节点都不通，检查网络后重试"
+        lines[#lines + 1] = "没有可用的 https 节点（明文镜像不参与登录与带令牌请求）"
     end
     return best ~= nil, table.concat(lines, "\n")
 end

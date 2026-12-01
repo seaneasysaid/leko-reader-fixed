@@ -14,7 +14,9 @@
     缩放过的像素字号），因此这里手工搭 FontFaceObj、不再走 `Font:getFace`
     —— 后者会把 size 再缩放一次（原版注释里记的同一个坑）。
 
-  * 回退链、灰阶变体、缓存策略与原版一致。
+  * 回退链、灰阶变体与原版一致；**缓存策略不同**：原版无上限，这里对
+    face_cache（MAX_FACE_CACHE）和 fallback_cache（MAX_FALLBACK_CACHE）都设了
+    上限，到顶清空。别再按原版那套「只增不删」来理解这里的缓存。
 --]]
 
 local FontList = require("fontlist")
@@ -31,7 +33,14 @@ local FaceFactory = {
     -- 缓存条目上限：key 含字号（12~72/0.5）× 字重（0~5.5/0.25）× 6 个变体，
     -- 反复调排版会持续堆 face（每个还带 fallback 链）。弱内存设备上必须封顶。
     MAX_FACE_CACHE = 128,
+    -- fallback face 同样要封顶。key 是 path|size|embolden，size 由
+    -- floor(base × variant_ratio) 派生，6 个变体 × 字号 × 字重能生出成千上万个
+    -- 不同的整数；每一项都握着 FontFaceObj + FreeType ftsize，而且之前只写不删、
+    -- 清 face_cache 也不回收（fallback_cache 还强引用着它们）。
+    MAX_FALLBACK_CACHE = 96,
+    fallback_cache_count = 0,
     fallback_cache = {}, -- path|size -> FontFaceObj (fallback faces shared across variants)
+    cache_policy = "bounded", -- 两表都有上限，到顶清空（与原版不同）
 }
 
 -- Size variants (relative to the base size)，逐项对齐 fanqie 原版 face_factory.lua。
@@ -236,7 +245,14 @@ function FaceFactory:_getFallbackFace(path, size, embolden_factor)
     if cached then return cached end
     local face = self:_buildFace(path, size, embolden_factor)
     if face then
+        -- 到顶清空（与 face_cache 同一策略）：fallback face 可以按需重建，
+        -- 最坏只是下一次弹窗重绘稍慢；不封顶则是永久驻留到设备重启。
+        if (self.fallback_cache_count or 0) >= (self.MAX_FALLBACK_CACHE or 96) then
+            self.fallback_cache = {}
+            self.fallback_cache_count = 0
+        end
         self.fallback_cache[key] = face
+        self.fallback_cache_count = (self.fallback_cache_count or 0) + 1
     end
     return face
 end
@@ -337,6 +353,10 @@ function FaceFactory:getFace(font_name, size, variant, doc_weight, face_index)
         if self.face_cache_count >= self.MAX_FACE_CACHE then
             self.face_cache = {}
             self.face_cache_count = 0
+            -- 只清 face_cache 会留下「主 face 已经没了、它的 fallback 还挂着」的
+            -- 孤儿：fallback_cache 仍强引用这堆 ftsize，内存根本不降。两表一起清。
+            self.fallback_cache = {}
+            self.fallback_cache_count = 0
         end
         self.face_cache[key] = face
         self.face_cache_count = self.face_cache_count + 1
@@ -348,6 +368,7 @@ function FaceFactory:clearCache()
     self.face_cache = {}
     self.face_cache_count = 0
     self.fallback_cache = {}
+    self.fallback_cache_count = 0
     self.font_paths_cache = {}
 end
 

@@ -5,6 +5,7 @@ local ffiutil = require("ffi/util")
 local BookOperationSpec = require("Leko/BookOperationSpec")
 local Diagnostics = require("Leko/Diagnostics")
 local BookService = require("Leko/BookService")
+local GcStep = require("Leko/GcStep")
 local MemoryGuard = require("Leko/MemoryGuard")
 local ProcessBudget = require("Leko/ProcessBudget")
 local Storage = require("Leko/Storage")
@@ -324,17 +325,22 @@ function AsyncBookOperation:_finish(worker)
     local function loadParentBook()
         if worker.cancelled then release(); return end
         dispatchState(worker, "loading", spec.loading, spec.total >= 100 and 98 or 3, spec.total)
-        collectgarbage("collect")
-        local book, load_err = Storage:loadBook(payload.book_id, { load_toc = payload.load_toc ~= false })
-        if not book then
-            dispatchCallback(worker, false, tostring(load_err or "任务完成但无法读取书籍"), payload, nil, release)
-            return
-        end
-        -- Disk preparation and UI presentation are separate states. The final
-        -- visible completion belongs to the coordinator that owns the reader or
-        -- mutation UI, not to this subprocess transport layer.
-        dispatchState(worker, "layout", spec.layout, spec.total >= 100 and 99 or 3, spec.total)
-        dispatchCallback(worker, true, nil, payload, book, release)
+        -- 整堆 collect 在 Kindle 上 200–800ms，而它正好压在「读者刚点完、正等
+        -- 结果」这一刻。改成先分几帧 step 收一轮，再把真正的活交回去 —— 屏幕
+        -- 在这几十毫秒里每帧都能响应。
+        GcStep:before(function()
+            if worker.cancelled then release(); return end
+            local book, load_err = Storage:loadBook(payload.book_id, { load_toc = payload.load_toc ~= false })
+            if not book then
+                dispatchCallback(worker, false, tostring(load_err or "任务完成但无法读取书籍"), payload, nil, release)
+                return
+            end
+            -- Disk preparation and UI presentation are separate states. The final
+            -- visible completion belongs to the coordinator that owns the reader or
+            -- mutation UI, not to this subprocess transport layer.
+            dispatchState(worker, "layout", spec.layout, spec.total >= 100 and 99 or 3, spec.total)
+            dispatchCallback(worker, true, nil, payload, book, release)
+        end)
     end
     local delay = tonumber(payload.parent_load_delay or 0) or 0
     if delay > 0 then UIManager:scheduleIn(delay, loadParentBook) else loadParentBook() end
