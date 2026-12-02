@@ -53,21 +53,17 @@ Shushan.USER_AGENT = "Mozilla/5.0 (Linux; Android 14; 23127PN0CC) "
 
 -- The aggregate runs the same service behind several mirrors.  They are NOT
 -- interchangeable per endpoint, so the node list is walked per request instead
--- of being pinned once at build time.  v5 was added in the v6 source; the two
--- IP mirrors are still listed there.
+-- of being pinned once at build time.  v5/v6 were added in the v6 source;
+-- the two plaintext IP mirrors were retired on 2026-12-02.
 -- 顺序 = 优先顺序。2026-11-20 用真实请求重排（GET /api/site/public ×3）：
---   v4 0.29s · v5 0.43s · v1 0.65s · v2 1.62s · v3 2.37s ·
---   113.44.163.166 5.46s（IP 镜像慢一个数量级，只作兜底）。
+--   v4 0.29s · v5 0.43s · v1 0.65s · v2 1.62s · v3 2.37s（v6 待测）。
 Shushan.HOSTS = {
     "https://v4.vossc.com",
     "https://v5.vossc.com",
     "https://v1.vossc.com",
     "https://v2.vossc.com",
     "https://v3.vossc.com",
-    "http://113.44.163.166:7001",
-    -- 2026-11-25 应 Sean 要求加回。曾因恒 502 于 11-20 摘除，现恢复参与轮换；
-    -- 慢节点由 HOST_STATS 动态排序自动沉底，静态位置只是同档时的兜底次序。
-    "http://1.94.248.5:7001",
+    "https://v6.vossc.com",
 }
 
 -- 退役节点名单：被 _rememberHost 记成首选并落进用户 login_info 的旧 host，
@@ -298,15 +294,15 @@ function Shushan:setLoginInfo(source, patch)
     return saved ~= false
 end
 
--- 2026-12-01: 明文 HTTP 镜像（两个裸 IP）只保留给 /api/site/public 探测用。
--- 账号密码（/api/login、/api/auth/login）和 x-novel-token 一律只走 https，
--- 否则一次慢节点切换就会把凭据和长期令牌明文过网。
+-- 2026-12-02: 两个明文 HTTP 裸 IP 已从 HOSTS 移除，全部节点均为 https。
+-- isSecureHost / secureHostOrder 保留作通用防线：将来若误配 http 节点，
+-- 账号密码（/api/login、/api/auth/login）与 x-novel-token 仍只走 https。
 function Shushan:isSecureHost(host)
     return tostring(host or ""):lower():match("^https://") ~= nil
 end
 
--- 只含 https 节点的 hostOrder。探测/自检仍用完整列表（见 checkNodes / probe），
--- 因为明文镜像本来就是为了「看清哪台快」才留着的。
+-- 只含 https 节点的 hostOrder（当前全部节点都满足）。
+-- 探测/自检也走同一份列表（见 checkNodes / probe）。
 function Shushan:secureHostOrder(source)
     local hosts = self:hostOrder(source)
     local secure = {}
