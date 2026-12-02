@@ -563,11 +563,6 @@ function Session:_decode(value, depth)
     return result
 end
 
-function Session:_proxyTarget(proxy)
-    if type(proxy) ~= "table" then return proxy end
-    return rawget(proxy, "__target") or proxy
-end
-
 local function methodFromTable(container, name)
     if type(container) ~= "table" then return nil end
     local value = rawget(container, name)
@@ -584,12 +579,6 @@ local function sourceMethodAlias(env, name)
     }
     local key = aliases[name]
     return key and type(env[key]) == "function" and env[key] or nil
-end
-
-local function callFunction(fn, receiver, args)
-    local ok, value = pcall(fn, receiver, unpack(args or {}))
-    if ok then return true, value end
-    return false, value
 end
 
 local function makeHostError(message)

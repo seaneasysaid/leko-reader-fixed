@@ -9,11 +9,6 @@ local TITLE_SUFFIXES = {
     "txt全集下载", "txt下载", "电子书下载", "电子书",
 }
 
-local SEMANTIC_CONTINUATIONS = {
-    "续", "续集", "前传", "后传", "番外", "外传", "第二部", "第2部", "二部", "2部",
-    "第三部", "第3部", "三部", "3部",
-}
-
 local BRACKET_PAIRS = {
     { "（", "）" }, { "(", ")" }, { "【", "】" }, { "[", "]" },
 }
@@ -136,14 +131,6 @@ local function removePunctuation(value)
     value = value:gsub("[%s%p%c]", "")
     for _, token in ipairs(PUNCTUATION) do value = removePlain(value, token) end
     return value
-end
-
-local function hasSemanticContinuation(extra)
-    extra = tostring(extra or "")
-    for _, marker in ipairs(SEMANTIC_CONTINUATIONS) do
-        if extra:sub(1, #marker) == marker then return true end
-    end
-    return false
 end
 
 function BookIdentity:normalizeTitle(value)

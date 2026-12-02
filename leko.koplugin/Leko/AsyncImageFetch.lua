@@ -20,6 +20,7 @@ local MemoryGuard = require("Leko/MemoryGuard")
 local ProcessBudget = require("Leko/ProcessBudget")
 local Storage = require("Leko/Storage")
 local SubprocessPayload = require("Leko/SubprocessPayload")
+local Util = require("Leko/Util")
 
 local AsyncImageFetch = {
     poll_interval = 0.15,
@@ -29,8 +30,6 @@ local AsyncImageFetch = {
     -- 单张上限 8MB；超过当异常处理（段评图一般几十 KB）。
     max_image_bytes = 8 * 1024 * 1024,
 }
-
-local workers = {}
 
 local function releaseBudget(worker)
     if not worker or not worker.budget_ticket then return end
@@ -77,14 +76,23 @@ local function downloadJob(job)
         pcall(os.remove, job.path)
         return { ok = false, error = "图片内容无效" }
     end
-    local f = io.open(job.path, "wb")
+    -- 先写同目录临时文件，确认写入完成后再原子提交。子进程被强杀时最终缓存
+    -- 路径不会留下半张图，file_exists 也就不会把残片当成有效缓存。
+    local temp_path = job.path .. ".part"
+    pcall(os.remove, temp_path)
+    local f = io.open(temp_path, "wb")
     if not f then return { ok = false, error = "无法写入图片缓存" } end
     local wrote, write_err = f:write(body)
+    local flushed, flush_err = f:flush()
     local ok_close, close_err = f:close()
-    if not wrote or not ok_close then
-        -- 半截文件必须删掉，否则 file_exists 会把它当成有效缓存永不重下。
-        pcall(os.remove, job.path)
-        return { ok = false, error = tostring(write_err or close_err or "写入图片失败") }
+    if not wrote or flushed == nil or not ok_close then
+        pcall(os.remove, temp_path)
+        return { ok = false, error = tostring(write_err or flush_err or close_err or "写入图片失败") }
+    end
+    local committed, commit_err = Util.replaceFile(temp_path, job.path)
+    if not committed then
+        pcall(os.remove, temp_path)
+        return { ok = false, error = tostring(commit_err or "无法提交图片缓存") }
     end
     return { ok = true, bytes = #body }
 end
@@ -92,7 +100,6 @@ end
 local function deliver(worker, ok, payload, err)
     local callback = worker.callback
     worker.callback = nil
-    workers[worker] = nil
     releaseBudget(worker)
     if worker.cancelled or type(callback) ~= "function" then return end
     local function run() pcall(callback, ok, payload, err) end
@@ -178,7 +185,6 @@ function AsyncImageFetch:fetch(url, path, callback)
         worker.started_at = socket.gettime()
         UIManager:scheduleIn(self.poll_interval, function() self:_poll(worker) end)
     end
-    workers[worker] = true
     local ticket = ProcessBudget:request{
         owner = worker,
         label = "段评配图",
@@ -204,6 +210,7 @@ function AsyncImageFetch:fetch(url, path, callback)
     return worker
 end
 
--- 曾经有一个 cancelAll()：全仓库无调用方，已移除。
--- 单个任务的取消走 start() 返回的 worker 自己的 cancel 句柄。
+-- 取消：调用方把返回的 worker.cancelled 置 true 即可，回调不会再触发；
+-- 已经在跑的子进程由超时后的 reap 逻辑回收。本模块不维护全局 cancelAll，
+-- 因为父进程从未需要跨任务统一取消。
 return AsyncImageFetch

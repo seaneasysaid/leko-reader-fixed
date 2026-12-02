@@ -296,41 +296,177 @@ end
 WebDAV、KOReader 的手机导入服务。正常书源没有一个会指向私网，所以默认阻断，
 只给显式的 `allow_private_hosts = true`（手机导入服务自测用）开口子。
 
-只做字面量判断：域名解析到私网地址这种情况这里看不见（LuaSocket 不暴露
-解析结果），所以这是「挡掉常见写法」，不是完整 SSRF 防护。
+这里做两层判断：
+  1) 字面量：覆盖 IPv4 的十进制/八进制/十六进制/省略段写法，以及 IPv6 的
+     回环、链路本地、ULA、IPv4-mapped / NAT64 等形式；
+  2) 解析结果：请求前对域名做一次 DNS 解析，任一结果落在私网就拒绝。
+解析失败时放行（离线/受限网络下不能因为解析不了就整体不可用），但字面量
+私网地址始终拒绝。
 ]]--
-local PRIVATE_HOST_PATTERNS = {
-    "^127%.",
-    "^0%.",
-    "^10%.",
-    "^192%.168%.",
-    "^169%.254%.",
-    "^172%.1[6-9]%.",
-    "^172%.2%d%.",
-    "^172%.3[01]%.",
-}
+local function parseNumericPart(part)
+    if part == "" then return nil end
+    if part:match("^0[xX]%x+$") then return tonumber(part:sub(3), 16) end
+    if part:match("^0[0-7]+$") then return tonumber(part, 8) end
+    if part:match("^%d+$") then return tonumber(part, 10) end
+    return nil
+end
+
+-- inet_aton 兼容解析：支持 1~4 段，最后一段覆盖剩余字节（127.1 == 127.0.0.1，
+-- 2130706433 / 0x7f000001 也是 127.0.0.1）。这些写法能绕过只看点分十进制的检查。
+local function parseIpv4(host)
+    if not host or host == "" or not host:match("^[%w%.]+$") then return nil end
+    local parts = {}
+    for part in host:gmatch("[^%.]+") do parts[#parts + 1] = part end
+    if #parts == 0 or #parts > 4 then return nil end
+    local values = {}
+    for index, part in ipairs(parts) do
+        local value = parseNumericPart(part)
+        if value == nil then return nil end
+        values[index] = value
+    end
+    if #values == 1 then
+        local value = values[1]
+        if value < 0 or value >= 4294967296 then return nil end
+        return {
+            math.floor(value / 16777216) % 256,
+            math.floor(value / 65536) % 256,
+            math.floor(value / 256) % 256,
+            value % 256,
+        }
+    end
+    for index = 1, #values - 1 do
+        if values[index] > 255 then return nil end
+    end
+    local last = values[#values]
+    local tail_bytes = 5 - #values
+    if last >= (256 ^ tail_bytes) then return nil end
+    local octets = {}
+    for index = 1, #values - 1 do octets[index] = values[index] end
+    for offset = tail_bytes - 1, 0, -1 do
+        octets[#octets + 1] = math.floor(last / (256 ^ offset)) % 256
+    end
+    if #octets ~= 4 then return nil end
+    return octets
+end
+
+local function ipv4IsPrivate(octets)
+    local a, b, c = octets[1], octets[2], octets[3]
+    if a == 0 or a == 10 or a == 127 then return true end
+    if a == 100 and b >= 64 and b <= 127 then return true end
+    if a == 169 and b == 254 then return true end
+    if a == 172 and b >= 16 and b <= 31 then return true end
+    if a == 192 and b == 168 then return true end
+    if a == 192 and b == 0 and (c == 0 or c == 2) then return true end
+    if a == 192 and b == 88 and c == 99 then return true end
+    if a == 198 and (b == 18 or b == 19) then return true end
+    if a == 198 and b == 51 and c == 100 then return true end
+    if a == 203 and b == 0 and c == 113 then return true end
+    if a >= 224 then return true end
+    return false
+end
+
+-- "::ffff:7f00:1" / "::ffff:127.0.0.1" / "::7f00:1" 这类嵌入 IPv4 的写法。
+local function embeddedIpv4(host)
+    local tail = host:match("::ffff:(.+)$") or host:match("^::(.+)$")
+    if not tail then return nil end
+    if tail:find("%.") then return parseIpv4(tail) end
+    local high, low = tail:match("^(%x+):(%x+)$")
+    if not high or not low then return nil end
+    high, low = tonumber(high, 16), tonumber(low, 16)
+    if not high or not low or high > 0xffff or low > 0xffff then return nil end
+    return {
+        math.floor(high / 256) % 256,
+        high % 256,
+        math.floor(low / 256) % 256,
+        low % 256,
+    }
+end
 
 local function isPrivateHost(host)
     host = tostring(host or ""):lower()
+    host = host:gsub("^%[", ""):gsub("%]$", ""):gsub("%.$", "")
+    -- 去掉 IPv6 zone id（fe80::1%eth0）。
+    host = host:gsub("%%[%w_%-%.]+$", "")
     if host == "" then return false end
-    if host == "localhost" or host == "localhost.localdomain" then return true end
-    -- IPv6 字面量（socket.url 会把 [::1] 的方括号去掉）。
-    if host == "::1" or host == "::" then return true end
-    -- 只匹配 IPv6 文本里的 fc00::/7 前缀，不能写成裸 "^fc"/"^fd"：
-    -- 那会把 fcdn.com 这类正常域名也封掉。
-    if host:match("^fe80:") or host:match("^fc[0-9a-f][0-9a-f]:")
-            or host:match("^fd[0-9a-f][0-9a-f]:") then
+    if host == "localhost" or host == "localhost.localdomain"
+            or host == "ip6-localhost" or host == "ip6-loopback"
+            or host:match("%.localhost$") then
         return true
     end
-    for _, pattern in ipairs(PRIVATE_HOST_PATTERNS) do
-        if host:match(pattern) then return true end
+    if host:find(":", 1, true) then
+        if host == "::1" or host == "::" then return true end
+        if host:match("^fe80:") or host:match("^fec0:")
+                or host:match("^fc[0-9a-f][0-9a-f]:")
+                or host:match("^fd[0-9a-f][0-9a-f]:") then
+            return true
+        end
+        if host:match("^64:ff9b::") or host:match("^64:ff9b:1::") then
+            local embedded = embeddedIpv4(host)
+            return embedded ~= nil and ipv4IsPrivate(embedded)
+        end
+        local embedded = embeddedIpv4(host)
+        if embedded then return ipv4IsPrivate(embedded) end
+        return false
+    end
+    local octets = parseIpv4(host)
+    if octets then return ipv4IsPrivate(octets) end
+    -- 非数字主机名一律交给解析结果判断；不要用 "^10%." 这类前缀兜底，
+    -- 那会把 10.example.com 这种正常域名误判成内网。
+    return false
+end
+
+Http.isPrivateHostLiteral = isPrivateHost
+
+local DNS_CACHE_TTL = 60
+local DNS_CACHE_LIMIT = 64
+local dns_cache = {}
+
+local function resolveHost(host)
+    local now = os.time()
+    local cached = dns_cache[host]
+    if cached and now - cached.at < DNS_CACHE_TTL then return cached.addresses end
+    -- 没有 DNS 模块的运行环境（部分子进程/测试桩）直接放行，字面量检查不受影响。
+    local dns = socket and socket.dns
+    if not dns or type(dns.toip) ~= "function" then return nil end
+    local ok, first, all = pcall(dns.toip, host)
+    if not ok or not first then return nil end
+    local addresses = {}
+    if type(all) == "table" then
+        for _, value in pairs(all) do
+            if type(value) == "string" then addresses[#addresses + 1] = value end
+        end
+    elseif type(all) == "string" then
+        addresses[#addresses + 1] = all
+    end
+    if #addresses == 0 and type(first) == "string" then addresses[1] = first end
+    local count = 0
+    for key in pairs(dns_cache) do count = count + 1; if count > DNS_CACHE_LIMIT then break end end
+    if count > DNS_CACHE_LIMIT then dns_cache = {} end
+    dns_cache[host] = { at = now, addresses = addresses }
+    return addresses
+end
+
+-- 请求前检查：字面量 + 解析结果的每一个地址。解析失败放行，字面量私网始终拒绝。
+local function hostIsBlocked(host)
+    if isPrivateHost(host) then return true end
+    local literal = tostring(host or ""):find(":", 1, true) or parseIpv4(tostring(host or ""))
+    if literal then return false end
+    local addresses = resolveHost(tostring(host or ""))
+    for _, address in ipairs(addresses or {}) do
+        if isPrivateHost(address) then return true end
     end
     return false
 end
 
+Http.isPrivateHost = hostIsBlocked
+
 function Http:isPrivateUrl(value)
     local parsed = socket_url.parse(tostring(value or "")) or {}
-    return isPrivateHost(parsed.host)
+    local host = parsed.host
+    if type(host) ~= "string" or host == "" then return false end
+    -- 与 Http:request 使用同一判定：字面量 + DNS 解析结果。解析是同步的，
+    -- 只适合后台/子进程调用，不要放进 UI 线程热路径。
+    return hostIsBlocked(host)
 end
 
 function Http:request(options)
@@ -343,7 +479,7 @@ function Http:request(options)
     -- 私网阻断放在重试环之外：一次也不该发出去。redirect 的每一跳在环里
     -- 另有一次检查（见下方）。手机导入服务那种确实要打本机的调用方显式传
     -- allow_private_hosts = true。
-    if options.allow_private_hosts ~= true and isPrivateHost(
+    if options.allow_private_hosts ~= true and hostIsBlocked(
             ((socket_url.parse(tostring(options.url or "")) or {}).host)) then
         return nil, "refusing private-network request"
     end
@@ -358,7 +494,7 @@ function Http:request(options)
                 local next_url = self:absolute(target_url, response.headers.location)
                 -- 重定向也是进来路，私网检查要跟着每一跳走：公网地址 302 到
                 -- 127.0.0.1 / 192.168.x.x 同样是 SSRF。
-                if options.allow_private_hosts ~= true and isPrivateHost(
+                if options.allow_private_hosts ~= true and hostIsBlocked(
                         ((socket_url.parse(tostring(next_url or "")) or {}).host)) then
                     return nil, "refusing redirect to private-network host"
                 end

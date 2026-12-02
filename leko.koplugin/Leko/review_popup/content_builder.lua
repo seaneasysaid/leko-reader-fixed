@@ -173,6 +173,10 @@ function ContentBuilder.build(items, opts)
     if type(items) ~= "table" or #items == 0 then
         return blocks
     end
+    -- 对比度必须真正作用于每个文本块，否则 UI 上调节对比度只会触发重排和
+    -- 位图缓存重建，显示却完全不变。
+    local contrast = tonumber(opts.contrast) or 0
+    local function fg(level) return adjustedGray(level, contrast) end
 
     local quote = not opts.skip_quote and buildQuoteText(items[1] and items[1].abstract)
     if quote then
@@ -180,7 +184,7 @@ function ContentBuilder.build(items, opts)
             kind = "paragraph",
             variant = "quote",
             text = quote,
-            fg = Blitbuffer.COLOR_BLACK,
+            fg = fg(0),
         }
     end
 
@@ -191,7 +195,7 @@ function ContentBuilder.build(items, opts)
         if item_index > 1 then
             blocks[#blocks + 1] = {
                 kind = "separator",
-                fg = grayForLevel(10),   -- 灰阶约 #AAA
+                fg = fg(10),   -- 灰阶约 #AAA
                 spacing_before = 0.54,
                 spacing_after = 0.54,
             }
@@ -209,7 +213,7 @@ function ContentBuilder.build(items, opts)
             kind = "paragraph",
             variant = "meta",
             text = meta,
-            fg = grayForLevel(5),
+            fg = fg(5),
             spacing_after = 0.18,
         }
 
@@ -219,7 +223,7 @@ function ContentBuilder.build(items, opts)
                 kind = "paragraph",
                 variant = "content",
                 text = content,
-                fg = Blitbuffer.COLOR_BLACK,
+                fg = fg(0),
             }
         end
 
@@ -253,7 +257,7 @@ function ContentBuilder.build(items, opts)
                 kind = "paragraph",
                 variant = "reply_toggle",
                 text = toggle_text,
-                fg = grayForLevel(4),
+                fg = fg(4),
                 spacing_before = 0.18,
                 action = (not item.replies_loading) and "toggle_replies" or nil,
                 item_index = item_index,
@@ -273,7 +277,7 @@ function ContentBuilder.build(items, opts)
                         kind = "paragraph",
                         variant = "reply_meta",
                         text = rmeta,
-                        fg = grayForLevel(6),
+                        fg = fg(6),
                         indent_level = 1,
                         spacing_before = 0.12,
                         item_index = item_index,
@@ -284,7 +288,7 @@ function ContentBuilder.build(items, opts)
                             kind = "paragraph",
                             variant = "reply",
                             text = rtext,
-                            fg = Blitbuffer.COLOR_BLACK,
+                            fg = fg(0),
                             indent_level = 1,
                             item_index = item_index,
                         }
@@ -318,7 +322,7 @@ function ContentBuilder.build(items, opts)
                         kind = "paragraph",
                         variant = "reply_toggle",
                         text = more_text,
-                        fg = grayForLevel(5),
+                        fg = fg(5),
                         indent_level = 1,
                         spacing_before = 0.12,
                         action = (not item.replies_loading) and "more_replies" or nil,

@@ -246,19 +246,30 @@ function Util.replaceFile(temp_path, target_path, options)
     local moved_backup = false
     if had_target then
         -- 上一次提交遗留的 .bak 先清掉，否则 rename(target -> .bak) 在 FAT 上会失败。
-        if lfs.attributes(backup_path, "mode") == "file" then os.remove(backup_path) end
-        local ok = os.rename(target_path, backup_path)
-        if ok then
-            moved_backup = true
-        else
-            -- 退路：删不掉 .bak 也至少要保证目标名空出来。
-            os.remove(target_path)
+        -- 清不掉时直接中止：目标文件仍然原封不动，不能为了继续写入而删掉唯一旧副本。
+        if lfs.attributes(backup_path, "mode") == "file" then
+            local removed, remove_err = os.remove(backup_path)
+            if not removed and lfs.attributes(backup_path, "mode") == "file" then
+                return false, "cannot remove stale backup: " .. tostring(remove_err or backup_path)
+            end
         end
+        local ok, backup_err = os.rename(target_path, backup_path)
+        if not ok then
+            -- 不再退化为 os.remove(target)。否则后续提交也失败时，旧文件会彻底丢失。
+            return false, "cannot back up existing file: " .. tostring(backup_err or target_path)
+        end
+        moved_backup = true
     end
     local renamed, rename_err = os.rename(temp_path, target_path)
     if not renamed then
         os.remove(temp_path)
-        if moved_backup then os.rename(backup_path, target_path) end
+        if moved_backup then
+            local restored, restore_err = os.rename(backup_path, target_path)
+            if not restored then
+                return false, tostring(rename_err) .. "; rollback failed: " .. tostring(restore_err)
+                    .. "; old content preserved at " .. backup_path
+            end
+        end
         return false, rename_err
     end
     if options.keep_backup ~= true and moved_backup then os.remove(backup_path) end
@@ -292,8 +303,14 @@ function Util.writeFile(path, content, binary, options)
         os.remove(temp_path)
         return false, write_err
     end
-    file:flush()
-    file:close()
+    -- Buffered writes can fail only at flush/close (notably on full FAT volumes).
+    -- Always close the handle, but never commit a temporary file after either error.
+    local flushed, flush_err = file:flush()
+    local closed, close_err = file:close()
+    if flushed == nil or closed == nil then
+        os.remove(temp_path)
+        return false, tostring(flush_err or close_err or "cannot finish writing file")
+    end
     return Util.replaceFile(temp_path, path, options)
 end
 

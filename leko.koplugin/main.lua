@@ -69,6 +69,8 @@ end
 
 function Leko:onExit()
     pcall(function() require("Leko/SearchResultCache"):onExit() end)
+    -- 卸载注入的 FileManager 菜单包装，避免热重载/禁用后留下旧 wrapper 链。
+    pcall(function() FileManagerTab:teardown() end)
     pcall(App.closeReadingStatistics, App)
     self:onFlushSettings()
 end

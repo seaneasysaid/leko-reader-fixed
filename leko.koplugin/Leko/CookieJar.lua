@@ -2,28 +2,116 @@
 local CookieJar = {}
 
 local function lower(value) return tostring(value or ""):lower() end
-local function hostOf(url)
-    return lower(tostring(url or ""):match("^https?://([^/%?:]+)") or "")
-end
-local function pathOf(url)
-    local path = tostring(url or ""):match("^https?://[^/]+(/[^%?#]*)") or "/"
-    return path ~= "" and path or "/"
-end
-local function defaultPath(url)
-    local path = pathOf(url)
-    if path == "/" then return "/" end
-    local parent = path:match("^(.*)/")
-    return parent and parent ~= "" and parent or "/"
-end
-local function domainMatches(host, domain)
-    domain = lower(domain):gsub("^%.", "")
-    return host == domain or host:sub(-#domain - 1) == "." .. domain
+
+local function splitUrl(url)
+    local text = tostring(url or "")
+    local scheme, rest = text:match("^([%a][%w+%.%-]*)://(.*)$")
+    if not scheme then return nil end
+    scheme = lower(scheme)
+    local authority, path = rest:match("^([^/%?#]*)(.*)$")
+    if not authority then return nil end
+    local host, port = authority:match("^%[([^%]]+)%]$"), nil
+    if host then
+        local after = authority:match("^%[[^%]]+%]:(%d+)$")
+        port = after and tonumber(after) or nil
+    else
+        -- Strip userinfo; it must never become part of the cookie domain.
+        authority = authority:match("@(.+)$") or authority
+        host, port = authority:match("^(.-):(%d+)$")
+        if not host then host = authority end
+        port = port and tonumber(port) or nil
+    end
+    host = lower(host):gsub("%.$", "")
+    if host == "" then return nil end
+    path = tostring(path or ""):match("^([^%?#]*)") or "/"
+    if path == "" then path = "/" end
+    if path:sub(1, 1) ~= "/" then path = "/" .. path end
+    local default_port = scheme == "https" and 443 or 80
+    return { scheme = scheme, host = host, port = port or default_port, path = path }
 end
 
--- A script may set a ready-to-send Cookie header rather than a Set-Cookie
--- response. Keep it URL-scoped; it has no synthetic Domain/Path attributes.
+local function hostOf(url)
+    local parsed = splitUrl(url)
+    return parsed and parsed.host or ""
+end
+
+local function pathOf(url)
+    local parsed = splitUrl(url)
+    return parsed and parsed.path or "/"
+end
+
+-- RFC 6265 default-path: the directory portion of the request path.
+local function defaultPath(url)
+    local parsed = splitUrl(url)
+    if not parsed then return "/" end
+    local path = parsed.path
+    if path == "" or path:sub(1, 1) ~= "/" then return "/" end
+    local parent = path:match("^(.*)/")
+    if not parent or parent == "" then return "/" end
+    return parent
+end
+
+local function domainMatches(host, domain)
+    domain = lower(domain):gsub("^%.", "")
+    if domain == "" then return false end
+    if host == domain then return true end
+    -- Only a real label boundary counts; "notexample.com" must not match "example.com".
+    return #host > #domain and host:sub(-#domain - 1) == "." .. domain
+end
+
+-- Common two-label public suffixes (best-effort, NOT the full PSL). Without
+-- this, evil.co.uk could set a cookie for ".co.uk" and every other .co.uk site
+-- would receive it. Keep the table small: devices have no room for a real PSL.
+local PUBLIC_SUFFIX_2LD = {
+    ["co.uk"] = true, ["org.uk"] = true, ["ac.uk"] = true, ["gov.uk"] = true,
+    ["com.cn"] = true, ["net.cn"] = true, ["org.cn"] = true, ["gov.cn"] = true,
+    ["com.hk"] = true, ["com.tw"] = true, ["com.jp"] = true, ["co.jp"] = true,
+    ["co.kr"] = true, ["com.au"] = true, ["co.nz"] = true, ["com.sg"] = true,
+    ["com.br"] = true,
+}
+
+-- A response may only set a cookie for its own host or a parent domain it
+-- actually belongs to. Without this, a hostile feed could inject credentials
+-- into an unrelated site visited later by the same content engine.
+local function domainAllowed(response_host, domain)
+    if response_host == "" or domain == "" then return false end
+    -- 公共后缀本身永远不能当 Domain，哪怕响应站就是它。
+    if PUBLIC_SUFFIX_2LD[domain] then return false end
+    if response_host == domain then return true end
+    -- IP literals (v4 or v6) are always host-only.
+    if response_host:match("^%d+%.%d+%.%d+%.%d+$") or response_host:find(":", 1, true) then return false end
+    if domain:match("^%d+%.%d+%.%d+%.%d+$") then return false end
+    -- Reject public suffixes and bare TLDs: at least two labels are required
+    -- and the last label must not be a single-character pseudo-TLD.
+    if not domain:find(".", 1, true) then return false end
+    return domainMatches(response_host, domain)
+end
+
+-- Path matching is a boundary match, not a raw prefix: "/foo" must not match
+-- "/foobar". "/foo" does match "/foo" and "/foo/bar".
+local function pathMatches(request_path, cookie_path)
+    if cookie_path == "" then cookie_path = "/" end
+    if request_path == cookie_path then return true end
+    if request_path:sub(1, #cookie_path) ~= cookie_path then return false end
+    if cookie_path:sub(-1) == "/" then return true end
+    return request_path:sub(#cookie_path + 1, #cookie_path + 1) == "/"
+end
+
 local function rawCookieKey(url)
     return "__leko_raw_cookie:" .. tostring(url or "")
+end
+
+-- Raw Cookie headers have no Set-Cookie attributes. Scope them to the origin
+-- (scheme + host + port) and the URL's default path instead of host only.
+local function rawCookieScope(url)
+    local parsed = splitUrl(url)
+    if not parsed then return nil end
+    return {
+        scheme = parsed.scheme,
+        host = parsed.host,
+        port = parsed.port,
+        path = defaultPath(url),
+    }
 end
 
 local MONTHS = {
@@ -66,23 +154,33 @@ local function parseSetCookie(value, request_url)
     if not first then return nil end
     local name, cookie_value = first:match("^%s*([^=]+)%s*=%s*(.*)$")
     if not name then return nil end
+    local scope = splitUrl(request_url)
+    if not scope then return nil end
     local cookie = {
         name = name,
         value = cookie_value or "",
-        domain = hostOf(request_url),
+        domain = scope.host,
         path = defaultPath(request_url),
         secure = false,
         host_only = true,
     }
+    local domain_rejected = false
     local max_age_seen = false
     for attribute in tostring(rest or ""):gmatch("[^;]+") do
         local key, val = attribute:match("^%s*([^=]+)%s*=?%s*(.-)%s*$")
         key = lower(key)
         if key == "domain" and val ~= "" then
-            cookie.domain = lower(val):gsub("^%.", "")
-            cookie.host_only = false
-        elseif key == "path" and val ~= "" then cookie.path = val
-        elseif key == "secure" then cookie.secure = true
+            local candidate = lower(val):gsub("^%.", ""):gsub("%.$", "")
+            if domainAllowed(scope.host, candidate) then
+                cookie.domain = candidate
+                cookie.host_only = false
+            else
+                domain_rejected = true
+            end
+        elseif key == "path" and val ~= "" then
+            cookie.path = val:sub(1, 1) == "/" and val or "/"
+        elseif key == "secure" then
+            cookie.secure = true
         elseif key == "max-age" then
             local seconds = tonumber(val)
             if seconds then
@@ -93,6 +191,7 @@ local function parseSetCookie(value, request_url)
             cookie.expires = parseExpires(val)
         end
     end
+    if domain_rejected then return nil end
     return cookie
 end
 
@@ -105,7 +204,7 @@ function CookieJar:add(source, request_url, set_cookie)
         local cookie = parseSetCookie(raw, request_url)
         if cookie then
             local key = cookie.domain .. "\t" .. cookie.path .. "\t" .. cookie.name
-            if cookie.value == "" or (cookie.expires and cookie.expires <= os.time()) then
+            if (cookie.value == "" or (cookie.expires and cookie.expires <= os.time())) then
                 source.cookies[key] = nil
             else
                 source.cookies[key] = cookie
@@ -126,27 +225,52 @@ function CookieJar:setHeader(source, request_url, value)
     source.cookies = source.cookies or {}
     local key = rawCookieKey(request_url)
     value = tostring(value or "")
-    if value == "" then source.cookies[key] = nil else source.cookies[key] = value end
+    if value == "" then
+        source.cookies[key] = nil
+        return true
+    end
+    local scope = rawCookieScope(request_url)
+    if not scope then return false end
+    -- Store a scoped record; keep reading legacy plain-string entries below.
+    source.cookies[key] = {
+        raw = true,
+        value = value,
+        scheme = scope.scheme,
+        host = scope.host,
+        port = scope.port,
+        path = scope.path,
+    }
     return true
+end
+
+local function rawApplies(scope, request)
+    if not scope or not request then return false end
+    return scope.scheme == request.scheme
+        and scope.host == request.host
+        and tonumber(scope.port) == tonumber(request.port)
+        and pathMatches(request.path, scope.path or "/")
 end
 
 function CookieJar:remove(source, request_url)
     if not source or type(source.cookies) ~= "table" then return false end
-    local wanted = tostring(request_url or "")
-    local wanted_host = hostOf(wanted)
+    local wanted = splitUrl(request_url)
+    if not wanted then return false end
+    local wanted_key = rawCookieKey(request_url)
     local removed = false
     for key, cookie in pairs(source.cookies) do
-        local match = key == rawCookieKey(wanted) or key == wanted
-        if not match and wanted_host ~= "" then
-            if type(cookie) == "string" then
-                local cookie_url = tostring(key or ""):match("^https?://")
-                    and tostring(key) or tostring(key or ""):match("^__leko_raw_cookie:(https?://.*)$")
-                match = cookie_url ~= nil and hostOf(cookie_url) == wanted_host
-            elseif type(cookie) == "table" and cookie.domain then
-                local domain = lower(cookie.domain):gsub("^%.", "")
-                match = cookie.host_only and wanted_host == domain
-                    or not cookie.host_only and domainMatches(wanted_host, domain)
-            end
+        local match = key == wanted_key or key == tostring(request_url or "")
+        if not match and type(cookie) == "string" then
+            local cookie_url = tostring(key or ""):match("^__leko_raw_cookie:(https?://.*)$")
+                or (tostring(key or ""):match("^https?://") and tostring(key) or nil)
+            local scope = cookie_url and splitUrl(cookie_url)
+            match = scope ~= nil and scope.host == wanted.host
+        elseif not match and type(cookie) == "table" and cookie.raw then
+            match = rawApplies(cookie, wanted)
+        elseif not match and type(cookie) == "table" and cookie.domain then
+            local domain = lower(cookie.domain):gsub("^%.", "")
+            local domain_ok = cookie.host_only and wanted.host == domain
+                or (not cookie.host_only and domainMatches(wanted.host, domain))
+            match = domain_ok and pathMatches(wanted.path, cookie.path or "/")
         end
         if match then source.cookies[key] = nil; removed = true end
     end
@@ -155,23 +279,32 @@ end
 
 function CookieJar:header(source, request_url)
     if not source or source.enabled_cookie_jar == false then return "" end
-    local host, path = hostOf(request_url), pathOf(request_url)
-    local secure = tostring(request_url or ""):match("^https://") ~= nil
+    local request = splitUrl(request_url)
+    if not request then return "" end
+    local secure = request.scheme == "https"
     local values = {}
+    local expired = {}
     for key, cookie in pairs(source.cookies or {}) do
         if type(cookie) == "string" then
+            -- Legacy raw entry: URL key, origin+directory scope.
             local key_text = tostring(key or "")
-            local cookie_url = key_text:match("^https?://") and key_text
-                or key_text:match("^__leko_raw_cookie:(https?://.*)$") or ""
-            if cookie_url ~= "" and hostOf(cookie_url) == host then values[#values + 1] = cookie end
+            local cookie_url = key_text:match("^__leko_raw_cookie:(https?://.*)$")
+                or (key_text:match("^https?://") and key_text or nil)
+            local scope = cookie_url and splitUrl(cookie_url)
+            if rawApplies(scope, request) then values[#values + 1] = cookie end
+        elseif type(cookie) == "table" and cookie.raw then
+            if rawApplies(cookie, request) then values[#values + 1] = tostring(cookie.value or "") end
         elseif type(cookie) == "table" and cookie.expires and cookie.expires <= os.time() then
-            source.cookies[key] = nil
-        elseif type(cookie) == "table" and (not cookie.secure or secure)
-            and (cookie.host_only and host == cookie.domain or (not cookie.host_only and domainMatches(host, cookie.domain)))
-            and path:sub(1, #cookie.path) == cookie.path then
-            table.insert(values, cookie.name .. "=" .. cookie.value)
+            expired[#expired + 1] = key
+        elseif type(cookie) == "table" then
+            local domain_ok = cookie.host_only and request.host == cookie.domain
+                or (not cookie.host_only and domainMatches(request.host, cookie.domain))
+            if domain_ok and (not cookie.secure or secure) and pathMatches(request.path, cookie.path or "/") then
+                values[#values + 1] = cookie.name .. "=" .. cookie.value
+            end
         end
     end
+    for _, key in ipairs(expired) do source.cookies[key] = nil end
     table.sort(values)
     return table.concat(values, "; ")
 end

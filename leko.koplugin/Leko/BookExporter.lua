@@ -34,12 +34,16 @@ local function atomicStream(path, callback)
     if not file then return nil, open_err end
     local called, result = xpcall(function() return callback(file, temp_path) end,
         function(err) return debug and debug.traceback and debug.traceback(tostring(err), 2) or tostring(err) end)
-    pcall(file.flush, file)
-    pcall(file.close, file)
+    local flushed, flush_err = file:flush()
+    local closed, close_err = file:close()
     if not called then os.remove(temp_path); return nil, result end
-    os.remove(path)
-    local renamed, rename_err = os.rename(temp_path, path)
-    if not renamed then os.remove(temp_path); return nil, rename_err end
+    if flushed == nil or closed == nil then
+        os.remove(temp_path)
+        return nil, tostring(flush_err or close_err or "无法完成导出文件写入")
+    end
+    -- 先备份旧文件再提交；rename 失败时旧导出仍然可用。不能先 os.remove 目标。
+    local committed, commit_err = Util.replaceFile(temp_path, path)
+    if not committed then return nil, commit_err end
     return path, result
 end
 

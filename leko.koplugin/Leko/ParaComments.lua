@@ -36,7 +36,7 @@ Leko/ShushanAuth.lua 用已存的邮箱/密码 + 可计算的 altcha PoW 自动�
   * 番茄 / QQ 都是**正文非空段落**的序号，但**基准不同**：
     番茄是 0 基（第 pid 段 = model.paragraphs[pid + 1]）；
     QQ 是 **1 基，且 pid 0 专门表示章节标题**（不是正文段落）。
-    基准记在 PLATFORMS 的 `pid_base` 上，由 toBackendPid / fromBackendPid 统一换算，
+    基准记在 PLATFORMS 的 `pid_base` 上，由 toBackendPid 统一换算成后端 para，
     模块对外（Paginator / ReaderView / 缓存）**一律只用 0 基段号**；
   * 七猫是**段落文本的内容指纹**（md5(去首尾空白的段落原文)[:8]），后端不认段号。
     所以只有「取评论正文」这一路要把本地段落现算成指纹（见 qmFingerprint）；
@@ -191,17 +191,6 @@ local PLATFORMS = {
     },
 }
 
---[[--
-后端 pid ↔ 模块内部 0 基段号 的换算（定义在 intText 之后，见下方）。
-
-* `toBackendPid(platform, pid)`：内部段号 → 发给后端的 `para` 值。
-* `fromBackendPid(platform, raw_pid)`：后端 `paragraph_id` → 内部段号；
-  该 pid 属于「非正文」（QQ 的标题槽）时返回 nil，调用方必须丢弃。
-
-基底差由 platform.pid_base 决定：pid_base = 1 的平台（QQ），后端 pid 1 才是
-正文第 1 段，且 pid 0 被标题占用。
-]]--
-
 local function text(value)
     return tostring(value == nil and "" or value)
 end
@@ -247,11 +236,9 @@ local function intText(value)
 end
 
 --[[--
-后端 pid ↔ 模块内部 0 基段号 的换算。
+后端 pid → 模块内部 0 基段号 的换算（目前只用于发给后端的 para 值）。
 
 * `toBackendPid(platform, pid)`：内部段号 → 发给后端的 `para` 值。
-* `fromBackendPid(platform, raw_pid)`：后端 `paragraph_id` → 内部段号；
-  该 pid 属于「非正文」（QQ 的标题槽）时返回 nil，调用方必须丢弃。
 
 基底差由 platform.pid_base 决定（见 PLATFORMS 的注释）：pid_base = 1 的平台
 （QQ）后端 pid 1 才是正文第 1 段，且 pid 0 被章节标题占用 —— 少加这个 offset
@@ -260,15 +247,6 @@ end
 local function toBackendPid(platform, pid)
     local base = tonumber(platform and platform.pid_base) or 0
     return intText((tonumber(pid) or 0) + base)
-end
-
-local function fromBackendPid(platform, raw_pid)
-    local number = tonumber(raw_pid)
-    if not number or number ~= math.floor(number) then return nil end
-    local base = tonumber(platform and platform.pid_base) or 0
-    -- pid_base = 1：后端 0 是标题槽，不映射到任何正文段落。
-    if number < base then return nil end
-    return number - base
 end
 
 --[[--
@@ -943,28 +921,6 @@ local function parseV6Comments(payload, platform)
     if quote_text == "" then quote_text = sanitizeParaText(data.quote) end
     if quote_text == "" then quote_text = sanitizeParaText(data.para_text) end
     return list, quote_text
-end
-
---[[--
-一页番茄评论算不算「可用响应」。
-
-镜像之间可用性并不一致：实测（2026-09-18）v3 会对同一个热段落回
-`200 + {"data":{"data_list":[]}}`（连 `common_list_info` 都没有），而同一时刻
-v4 正常给 20 条。`Shushan:requestJson` 是「validate 通过就停在当前镜像」，
-所以只要 `data` 是表就算通过的话，这一请求会停在 v3、把空页当成结果 ——
-读者点开十万条评论的段落依旧只看到 20 条，正是要修的现象。
-
-于是要求响应「要么真有条目，要么明确说了 has_more=false」；不满足就当作
-这台镜像没给出数据，交给 Shushan 继续轮换下一台。
-]]--
-local function fqPageUsable(payload)
-    local data = payload.data
-    if type(data) ~= "table" or type(data.data_list) ~= "table" then return false end
-    if #data.data_list > 0 then return true end
-    local info = payload.common_list_info
-    if type(info) ~= "table" then info = data.common_list_info end
-    -- 空页且服务端明确说「没有更多」才算正常收尾。
-    return type(info) == "table" and info.has_more == false
 end
 
 --[[--

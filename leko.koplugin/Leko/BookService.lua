@@ -34,21 +34,13 @@ local BookService = {
     full_cache_step_delay = 0.30,
 }
 
+-- 与 BookInfoView 共用的边界收敛；实现只在 Util 里维护一份。
 local function boundedIntro(value)
-    local limit = tonumber(Util.PRESENTATION_TEXT_LIMIT or 500) or 500
-    if type(Util.truncateUtf8) == "function" then return Util.truncateUtf8(value, limit) end
-    value = tostring(value or "")
-    if #value <= limit then return value end
-    return value:sub(1, math.max(0, limit - 3)) .. "…"
+    return Util.truncateUtf8(value, Util.PRESENTATION_TEXT_LIMIT)
 end
 
 local function boundedCover(value)
-    if type(Util.safeCoverDescriptor) == "function" then return Util.safeCoverDescriptor(value) end
-    local limit = tonumber(Util.COVER_DESCRIPTOR_LIMIT or (16 * 1024)) or (16 * 1024)
-    if value == nil then return nil end
-    value = tostring(value)
-    if value == "" or #value > limit then return nil end
-    return value
+    return Util.safeCoverDescriptor(value)
 end
 
 local function clearInlineResponseFields(value)

@@ -9,7 +9,7 @@
 
 > 6.7 在 Kobo（KOReader v2026.07.2 / FW 4.38.23697 / 1264×1680）上点开带配图的段评直接崩掉 KOReader。
 > 与 6.7 的改动无关 —— 出错代码自 11-30 起一个字没动过（与备份逐字节相同），是 **Kobo 这条路径第一次被执行到**才暴露。
-> 不升版本号，只改段评配图的黑边检测和表情表，不动任何数据格式。
+> 不升版本号：先修段评配图的黑边检测与表情表；同轮按全量审查补了一批健壮性修复，均不动任何数据格式。
 
 ### 💥 崩溃
 
@@ -64,6 +64,35 @@ stack traceback:
   36.8–88.8ms）无 traceback、无 Leko 相关 ERROR/WARN。
 - 说明：Kobo 日志里的 `crengine font` 注册失败（`arshuyuansongg30_bd.ttf` / `ub_arming.ttf`）是设备自带
   加密字体，KOReader 自己每次都报，与插件无关。
+
+### 🛡 同轮：全量 Debug 健壮性修复（不升版本号）
+
+> 一轮全量缺陷审查后顺手补的健壮性修复，不改数据格式、不动 UI 布局。
+> 重点是「失败要能被发现」：多处落盘/导出失败以前仍返回成功，现在如实报错并保留重试状态。
+
+**落盘与导出**
+
+- `Util.replaceFile`：备份 rename 失败时不再删目标文件；`writeFile` 检查 `flush/close` 返回值，失败不提交。
+- `BookExporter` / `AsyncImageFetch`：先写临时文件再原子提交，失败不会留下半截文件。
+- `Storage`：进度/目录/摘要/书籍/书库/书源等保存入口返回真实结果；失败保留 dirty 标记，下一轮重试。
+- `Storage.migrateSourceIds`：改为最后提交 —— `sources`、书架 summary、完成标记全部成功后一次落盘；任一步失败回滚内存，避免「源新 id、book.lua 旧 id」的半迁移状态被下一次启动误判为完成。
+- 孤儿书（只有 summary、没有 `book.lua`）降级为 warn 跳过，不再让整次迁移永远停在未完成。
+
+**Cookie 与网络**
+
+- `CookieJar` 重写作用域：只允许响应站为自己或父域设置 Domain，拒绝裸 TLD 与 `co.uk`/`com.cn` 等常见二段公共后缀；路径按边界匹配；原始 `Cookie` 头锁定 scheme/host/port/默认路径；保留 Secure。
+- `Http` 私网判定：支持十进制/十六进制/省略段 IPv4、IPv4-mapped/NAT64、IPv6 特殊段；新增 DNS 解析检查（60s 缓存），请求与每跳重定向同一判定；`isPrivateUrl` 与请求判定统一。
+
+**段评与清理**
+
+- 段评弹窗 `contrast` 此前算了没用，`adjustedGray` 现已接入所有前景色。
+- 删除零调用代码（`BookIdentity`/`ParaComments`/`QuickJS`/`AsyncImageFetch` 若干死函数），`ReaderView` 去掉未用导入，`BookInfoView`/`BookService` 复用 `Util`；`FileManagerTab:teardown()` 接入 `onExit`。
+
+**验证**
+
+- Lua 语法 116/116；`harness.js` 6/6（含孤儿书、迁移失败注入）。
+- 新增 `verify_cookiejar.js`（12 项）、`verify_writefile.js` 扩到 7 项（含 flush/close 失败）。
+- `audit.js` 48+17、`verify_color8.js` 11、`verify_emoticon.js` 15 全绿。
 
 ## [0.16.0-fixed.6.7] - 2026-12-01（Kindle 实机日志回归）
 
