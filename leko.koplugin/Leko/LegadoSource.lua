@@ -2482,6 +2482,11 @@ function LegadoSource:search(source, keyword, page, options)
         local discovery_limit
         if options.search_mode == "global" then
             discovery_limit = math.min(#nodes, math.max(60, math.floor(max_results) * 6))
+        elseif options.search_mode == "content" then
+            -- 书籍换源：聚合源（书山）把同一本书分散在几百个镜像站，
+            -- 同名行可能排在很后面。扫全部候选行，否则穿越小说这类
+            -- 源站永远进不了前 10 行、换源列表里看不到。
+            discovery_limit = #nodes
         else
             discovery_limit = math.min(#nodes, math.max(1, math.floor(max_results)))
         end
@@ -2525,17 +2530,17 @@ function LegadoSource:search(source, keyword, page, options)
                     end
                 end
             else
-                -- Global search keeps every distinct relevant book, best first
-                -- (aggregate sources like 书山 return hundreds of different
-                -- books; collapsing to one row threw the list away).  Same-title
-                -- switch still selects exactly one row.
+                -- Global search keeps every distinct relevant book, best first;
+                -- same-title source switching now likewise keeps every matching
+                -- row (aggregate 书山 repeats one book across many mirror sites).
                 local ranked
                 if options.search_mode == "global" then
                     ranked = BookIdentity:rankedSearchResults(discovered, keyword, max_results)
                 else
-                    local selected = BookIdentity:bestExactTitle(discovered, options.search_title,
-                        options.search_author, false)
-                    ranked = selected and { { item = selected } } or {}
+                    -- 换源也返回聚合源的全部同名源站（与全局搜索一致），
+                    -- 不再只留一条 bestExactTitle——否则用户没法在多个镜像站里挑。
+                    ranked = BookIdentity:sameTitleResults(discovered, options.search_title,
+                        options.search_author, #discovered)
                 end
                 if #ranked == 0 then
                     restoreRuntimeSuppression()

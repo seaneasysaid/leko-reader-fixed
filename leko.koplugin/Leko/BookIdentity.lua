@@ -290,5 +290,29 @@ function BookIdentity:bestExactTitle(results, wanted_title, wanted_author, prefe
     return best, best_score
 end
 
+-- 返回所有同名的候选源站（不去重：聚合源的每个镜像站各占一行）。
+-- 用于书籍换源：与全局搜索一样把聚合源（书山）里同一本书的多个源站
+-- 全部列出来，按「标题精确 + 作者匹配」排序，真书/作者一致的行在前。
+function BookIdentity:sameTitleResults(results, wanted_title, wanted_author, max_n)
+    max_n = tonumber(max_n) or #(type(results) == "table" and results or {})
+    local scored = {}
+    local want_norm = self:normalizeTitle(wanted_title)
+    for index, item in ipairs(type(results) == "table" and results or {}) do
+        if self:sameTitle(wanted_title, item and item.title) then
+            local score = 100
+            if self:normalizeTitle(item.title) == want_norm then score = score + 20 end
+            if not self:authorDiffers(wanted_author, item and item.author) then score = score + 8 end
+            scored[#scored + 1] = { item = item, score = score, order = index }
+        end
+    end
+    table.sort(scored, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        return a.order < b.order
+    end)
+    local out = {}
+    for i = 1, math.min(#scored, max_n) do out[#out + 1] = scored[i] end
+    return out
+end
+
 return BookIdentity
 
