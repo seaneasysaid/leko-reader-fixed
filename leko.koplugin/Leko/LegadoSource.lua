@@ -2481,7 +2481,13 @@ function LegadoSource:search(source, keyword, page, options)
         -- to the cap could deduplicate down to a single row.
         local discovery_limit
         if options.search_mode == "global" then
-            discovery_limit = math.min(#nodes, math.max(60, math.floor(max_results) * 6))
+            -- 聚合源（书山）把同一本书的几十个镜像站排在很后面：2026-12-07
+            -- 实测搜「我与未来有扇门」接口返回 707 行、22 个同名站点，只有
+            -- 4 个落在旧的 max(60, limit*6)=300 行窗口内，其余 18 个全被截断，
+            -- 全局搜索界面只剩 5 条。改为扫全部行，由下游 rankedSearchResults
+            -- 按标题/作者投票排序、max_results 截断，真书镜像自然排在最前，
+            -- 既展示全部站点又不会把无关书顶上来。
+            discovery_limit = #nodes
         elseif options.search_mode == "content" then
             -- 书籍换源：聚合源（书山）把同一本书分散在几百个镜像站，
             -- 同名行可能排在很后面。扫全部候选行，否则穿越小说这类
