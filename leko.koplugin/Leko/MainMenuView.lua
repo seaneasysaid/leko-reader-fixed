@@ -379,7 +379,7 @@ function MainMenuView:init()
     self.onLeftButtonTap = function() self:onReturn() end
     self.item_table = {
         { text = "查找书籍", mandatory = "在线搜索", action = "search" },
-        { text = "搜索设置", mandatory = "每条书源最多 " .. tostring(SearchSettings:getLimit()) .. " 个结果 ›", action = "search_settings" },
+        { text = "搜索设置", mandatory = "封面候选每条书源最多 " .. tostring(SearchSettings:getLimit()) .. " 个 ›", action = "search_settings" },
         { text = "导出设置", mandatory = Storage:getExportDirectoryLabel() .. " ›", action = "export_settings" },
         { text = "导入本地书籍", mandatory = "TXT ›", action = "imports" },
         { text = "书源", mandatory = cached_storage
@@ -506,12 +506,12 @@ function MainMenuView:showSearchSettings()
                 self._search_settings_dialog = nil
                 for _, item in ipairs(self.item_table or {}) do
                     if item.action == "search_settings" then
-                        item.mandatory = "每条书源最多 " .. tostring(value) .. " 个结果 ›"
+                        item.mandatory = "封面候选每条书源最多 " .. tostring(value) .. " 个 ›"
                         break
                     end
                 end
                 if self.updateItems then self:updateItems() end
-                UIManager:show(Notification:new{ text = "每个书源最多检查 " .. tostring(value) .. " 条结果" })
+                UIManager:show(Notification:new{ text = "封面换源时每个书源最多检查 " .. tostring(value) .. " 条结果" })
             end,
         }}
     end
@@ -523,7 +523,7 @@ function MainMenuView:showSearchSettings()
         end,
     }}
     self._search_settings_dialog = ButtonDialog:new{
-        title = "每条书源最多显示多少个结果",
+        title = "封面换源：每条书源最多检查多少条候选",
         modal = true,
         buttons = buttons,
         tap_close_callback = function() self._search_settings_dialog = nil end,

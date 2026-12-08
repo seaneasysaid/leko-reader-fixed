@@ -2490,8 +2490,8 @@ function LegadoSource:search(source, keyword, page, options)
             -- 实测搜「我与未来有扇门」接口返回 707 行、22 个同名站点，只有
             -- 4 个落在旧的 max(60, limit*6)=300 行窗口内，其余 18 个全被截断，
             -- 全局搜索界面只剩 5 条。改为扫全部（上限 2000）候选行，由下游
-            -- rankedSearchResults 按标题/作者投票排序、max_results 截断，
-            -- 真书镜像自然排在最前，既展示全部站点又不让无关书顶上来。
+            -- rankedSearchResults 按标题/作者投票排序并保留全部命中行，
+            -- 真书镜像自然排在最前；列表分页交给 SearchView 的「继续加载」。
             discovery_limit = math.min(#nodes, AGGREGATE_DISCOVERY_CAP)
         elseif options.search_mode == "content" then
             -- 书籍换源：聚合源（书山）把同一本书分散在几百个镜像站，
@@ -2546,7 +2546,10 @@ function LegadoSource:search(source, keyword, page, options)
                 -- row (aggregate 书山 repeats one book across many mirror sites).
                 local ranked
                 if options.search_mode == "global" then
-                    ranked = BookIdentity:rankedSearchResults(discovered, keyword, max_results)
+                    -- 全局搜索：书名包含关键词（或同名）的行全部保留，不在数据层
+                    -- 按「搜索结果上限」截断；列表由 SearchView 的「继续加载」
+                    -- 分页逐批展开，保证用户能翻到全部命中行。
+                    ranked = BookIdentity:rankedSearchResults(discovered, keyword, #discovered)
                 else
                     -- 换源也返回聚合源的全部同名源站（与全局搜索一致），
                     -- 不再只留一条 bestExactTitle——否则用户没法在多个镜像站里挑。

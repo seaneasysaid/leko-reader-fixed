@@ -1,3 +1,5 @@
+local ChineseConvert = require("Leko/ChineseConvert")
+
 local BookIdentity = {}
 
 -- Remove presentation/edition metadata only. Semantic title continuations such
@@ -32,6 +34,45 @@ local function utf8Length(value)
     value = tostring(value or "")
     local _, continuation = value:gsub("[\128-\191]", "")
     return #value - continuation
+end
+
+local function eachUtf8(value, callback)
+    value = tostring(value or "")
+    local index = 1
+    while index <= #value do
+        local first = value:byte(index)
+        local width = first < 0x80 and 1 or (first < 0xE0 and 2 or (first < 0xF0 and 3 or 4))
+        callback(value:sub(index, index + width - 1))
+        index = index + width
+    end
+end
+
+-- Full-width ASCII forms (U+FF01..U+FF5E) map one-to-one onto ASCII
+-- (0x21..0x7E).  Search boxes and several older book sites emit Ａ１ instead
+-- of A1; folding both sides before comparison keeps a typed query matching.
+local FULLWIDTH_TO_ASCII = {}
+do
+    local function utf8Char(cp)
+        if cp < 0x80 then return string.char(cp) end
+        if cp < 0x800 then
+            return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
+        end
+        return string.char(0xE0 + math.floor(cp / 0x1000),
+            0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+    end
+    for cp = 0xFF01, 0xFF5E do
+        FULLWIDTH_TO_ASCII[utf8Char(cp)] = string.char(cp - 0xFEE0)
+    end
+end
+
+local function foldForMatch(value)
+    local mapped = {}
+    eachUtf8(value, function(char)
+        mapped[#mapped + 1] = FULLWIDTH_TO_ASCII[char] or char
+    end)
+    -- Traditional forms collapse onto their simplified counterpart so a
+    -- 繁體 title and a 简体 query meet in the middle.
+    return ChineseConvert.t2s(table.concat(mapped))
 end
 
 local function removePlain(value, needle)
@@ -134,7 +175,7 @@ local function removePunctuation(value)
 end
 
 function BookIdentity:normalizeTitle(value)
-    value = trim(value):lower():gsub("　", " ")
+    value = foldForMatch(trim(value)):lower():gsub("　", " ")
     value = value:gsub("^%s*书名%s*[：:]?%s*", "")
     local author_pos = value:find("作者：", 1, true) or value:find("作者:", 1, true)
     if author_pos then value = value:sub(1, author_pos - 1) end
@@ -152,7 +193,7 @@ function BookIdentity:sameTitle(left, right)
 end
 
 function BookIdentity:normalizeAuthor(value)
-    value = trim(value):lower():gsub("　", " ")
+    value = foldForMatch(trim(value)):lower():gsub("　", " ")
     value = value:gsub("^%s*作者%s*[：:]?%s*", "")
     value = value:gsub("^%s*author%s*[：:]?%s*", "")
     value = value:gsub("^%s*by%s+", "")
@@ -222,9 +263,10 @@ end
 -- Ranked variant of bestSearchResult for aggregate sources (书山原生): one
 -- upstream search returns many distinct books, so collapsing to the single
 -- best row throws away everything the user searched for.  Scores every row,
--- drops near-duplicates (same normalized title+author — the aggregate repeats
--- the same book across dozens of mirror sites), sorts by score and returns at
--- most max_n entries as { item, score, kind } records.
+-- keeps every matching row (no title dedupe: each mirror site is its own
+-- entry, which is what the search list and source switching both want),
+-- sorts by score then arrival order, and returns at most max_n entries as
+-- { item, score, kind } records.
 function BookIdentity:rankedSearchResults(results, keyword, max_n)
     max_n = tonumber(max_n) or 10
     -- Author voting: among rows whose title is an exact match for the keyword,

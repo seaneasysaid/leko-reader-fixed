@@ -12,7 +12,11 @@ local StreamingResultList = require("Leko/StreamingResultList")
 local UI = require("Leko/UI")
 
 local SearchResults = StreamingResultList:extend{
+    -- 全局搜索列出全部命中行：数据层不截断，列表一次只画一页，
+    -- 超出的用底部「继续加载」按钮分批展开，护住 e-ink 的刷新成本。
     max_results = nil,
+    page_step = 30,
+    _page_size = 30,
     immediate_refresh_threshold = 0,
 }
 
@@ -33,10 +37,19 @@ function SearchResults:buildItems()
             separator = false,
         }
     end
-    for _, result in ipairs(self.results or {}) do
+    local visible = math.min(count, tonumber(self._page_size) or self.page_step or 30)
+    for index = 1, visible do
+        local result = self.results[index]
         local formatted = SearchResultFormatter:bookItem(result, { mode = "global" })
         formatted.result = result
         items[#items + 1] = formatted
+    end
+    if count > visible then
+        items[#items + 1] = {
+            text = "继续加载（还剩 " .. tostring(count - visible) .. " 条）",
+            load_more = true,
+            separator = false,
+        }
     end
     if not self.searching and count == 0 then
         items[#items + 1] = {
@@ -54,8 +67,20 @@ function SearchResults:_installMenuCallbacks()
         if item.refresh_search then
             return menu:requestManualRefresh()
         end
+        if item.load_more then
+            return menu:_loadMoreResults()
+        end
         return select(menu, item)
     end
+end
+
+function SearchResults:_loadMoreResults()
+    return UI.defer(self, "load_more_results", function()
+        if self._disposed then return end
+        local page_step = math.max(1, tonumber(self.page_step) or 30)
+        self._page_size = (tonumber(self._page_size) or page_step) + page_step
+        self:refreshItems()
+    end)
 end
 
 function SearchResults:_sortResultsIfNeeded()
@@ -379,6 +404,8 @@ function SearchView:search(keyword, options)
                 view.discovered_count = 0
                 view.overflow_count = 0
                 view._last_progress_paint = nil
+                -- 重新搜索从第一屏开始，别把上一次「继续加载」翻出来的页数带过来。
+                view._page_size = view.page_step
                 view:_initializeResults()
                 view.searching = true
                 view.scanned = 0

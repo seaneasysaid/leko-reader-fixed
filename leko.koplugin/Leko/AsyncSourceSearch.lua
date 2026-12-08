@@ -344,7 +344,9 @@ local function executeSourceJob(job)
                 cache_read = false,
                 cache_write = false,
                 save_runtime = false,
-                max_results = inspect_limit,
+                -- 只有封面换源仍按取源上限截断（封面要挂 sidecar，代价高）；
+                -- 全局搜索和书籍换源都要拿回全部命中行，由列表分页展开。
+                max_results = job.mode == "cover" and inspect_limit or nil,
                 lazy_search = true,
                 search_mode = job.mode,
                 search_title = job.book_title,
@@ -364,11 +366,11 @@ local function executeSourceJob(job)
                 local elapsed_ms = math.floor(math.max(0, socket.gettime() - search_started) * 1000 + 0.5)
                 payload.health = SourceHealth:record(source, "online", elapsed_ms, nil, nil)
                 if job.mode == "global" then
-                    -- LegadoSource 已在 2000 行窗口内做完作者投票排序，并按结果
-                    -- 上限截断，found 到此最多 inspect_limit 条。这里再走一次
+                    -- LegadoSource 已在 2000 行窗口内做完作者投票排序，且不再按
+                    -- 「搜索结果上限」截断，found 即全部命中行。这里再走一次
                     -- rankedSearchResults 只为给每条补 match_score/match_kind
-                    -- （结果列表与 health 的 exact 判定要用），不是重新筛全量。
-                    local ranked = BookIdentity:rankedSearchResults(found, job.keyword, inspect_limit)
+                    -- （结果列表与 health 的 exact 判定要用），不丢任何一条。
+                    local ranked = BookIdentity:rankedSearchResults(found, job.keyword, #found)
                     for _, hit in ipairs(ranked) do
                         local candidate = compactResult(hit.item, source, false)
                         candidate.match_score = hit.score
