@@ -364,11 +364,10 @@ local function executeSourceJob(job)
                 local elapsed_ms = math.floor(math.max(0, socket.gettime() - search_started) * 1000 + 0.5)
                 payload.health = SourceHealth:record(source, "online", elapsed_ms, nil, nil)
                 if job.mode == "global" then
-                    -- Rank the FULL result list, then truncate.  Truncating
-                    -- first was wrong for aggregate sources: 书山 repeats the
-                    -- same book across dozens of site mirrors, so the first
-                    -- inspect_limit rows deduplicated down to a single row.
-                    -- Scoring is cheap; the cap only bounds what we emit.
+                    -- LegadoSource 已在 2000 行窗口内做完作者投票排序，并按结果
+                    -- 上限截断，found 到此最多 inspect_limit 条。这里再走一次
+                    -- rankedSearchResults 只为给每条补 match_score/match_kind
+                    -- （结果列表与 health 的 exact 判定要用），不是重新筛全量。
                     local ranked = BookIdentity:rankedSearchResults(found, job.keyword, inspect_limit)
                     for _, hit in ipairs(ranked) do
                         local candidate = compactResult(hit.item, source, false)
@@ -394,11 +393,17 @@ local function executeSourceJob(job)
                             end
                         end
                     else
-                        local item = BookIdentity:bestExactTitle(limited, job.book_title, job.book_author, false)
-                        if item then
-                            local candidate = compactResult(item, source, false)
-                            candidate.author_mismatch = BookIdentity:authorDiffers(job.book_author, item.author)
-                            payload.results[1] = candidate
+                        -- 换源：逐条 emit 全部同名源站，不再只留一条 bestExactTitle。
+                        -- 聚合源（书山）把同一本书分散在几十个镜像站；同名行已由
+                        -- LegadoSource:search 的 sameTitleResults 排好序（标题精确+
+                        -- 作者匹配在前），这里逐行转候选。BookSourceView 的
+                        -- resultKey = source_id + book_url，多个镜像天然分行显示。
+                        for _, item in ipairs(limited) do
+                            if BookIdentity:sameTitle(job.book_title, item.title) then
+                                local candidate = compactResult(item, source, false)
+                                candidate.author_mismatch = BookIdentity:authorDiffers(job.book_author, item.author)
+                                payload.results[#payload.results + 1] = candidate
+                            end
                         end
                     end
                     if #payload.results == 0 and #found > 0 then payload.no_same_title = true end

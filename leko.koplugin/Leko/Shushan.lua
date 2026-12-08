@@ -68,8 +68,12 @@ Shushan.HOSTS = {
 
 -- 退役节点名单：被 _rememberHost 记成首选并落进用户 login_info 的旧 host，
 -- hostOrder 会对它们禁用插队（避免每次请求先白等一个超时）。
--- 字段保留为空表——hostOrder 直接索引该表，删除字段会导致 nil 索引报错。
-Shushan.RETIRED_HOSTS = {}
+-- 6.6 及更早版本不拦明文节点，升级上来的老用户 login_info 里可能还存着
+-- 这两个已删的裸 IP；列在这里让它们不再插队，首请求不再白等一次超时。
+Shushan.RETIRED_HOSTS = {
+    ["http://113.44.163.166:7001"] = true,
+    ["http://1.94.248.5:7001"] = true,
+}
 
 Shushan.REQUEST_TIMEOUT = 20
 Shushan.MAX_BYTES = 4 * 1024 * 1024
@@ -360,8 +364,20 @@ function Shushan:hostOrder(source)
         end
     end
     -- 退役节点即便被记成 preferred 也不插队：插队等于每次请求先白等一个超时。
+    -- 只允许当前 HOSTS 里的成员插队：老用户 login_info 可能存着早已删掉的节点，
+    -- 泛化地挡在门外，不必每次为一个具体退役 host 补 RETIRED_HOSTS 条目。
     -- 上次成功过的节点仍然第一优先（它刚刚证明了自己）。
-    if preferred ~= "" and not self.RETIRED_HOSTS[preferred] then push(preferred) end
+    local preferred_allowed = false
+    if preferred ~= "" and not self.RETIRED_HOSTS[preferred] then
+        preferred = text(preferred):gsub("/+$", "")
+        for index = 1, #self.HOSTS do
+            if preferred == text(self.HOSTS[index]):gsub("/+$", "") then
+                preferred_allowed = true
+                break
+            end
+        end
+    end
+    if preferred_allowed then push(preferred) end
 
     local ranked = {}
     for index = 1, #self.HOSTS do
