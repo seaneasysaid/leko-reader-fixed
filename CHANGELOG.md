@@ -13,7 +13,7 @@
 
 - 根因：`LegadoSource` 换源已扫描全量候选行并用 `sameTitleResults` 返回全部同名行，但 `AsyncSourceSearch` 的 content 分支仍先截断到取源上限、再用 `bestExactTitle` 只写 `payload.results[1]`，所以 12-06 那次改动在界面上一条镜像都多不出来。
 - 修法：content 分支照 cover 分支逐行 emit 全部同名候选（保留 `author_mismatch` 标记与 `no_same_title` 语义）。`BookSourceView:resultKey` 是 `source_id + book_url`，同一书源多个镜像天然分行显示，视图层不用动。
-- 注意：换源会跳过当前书源（`skipped_id = book.source_id`），书山的书在换源列表里不会出现书山自己的镜像；这条改动真正受益的是"从别的源换到书山"的场景。
+- 说明：这条在 12-08 第二轮补全——只把同名行 emit 出来还不够，换源此前还会把**整个书山源**跳过（`skipped_id = book.source_id`），所以书山的书换源时第一条被踢掉的就是书山自己。现已改为只剔除「正在读的那一条」，详见下面「换源/搜书三处修复」。
 
 ### 🛡️ 聚合源全量扫描加成本上限（F3）
 
@@ -45,7 +45,15 @@
 - 列表层：`SearchResults` 一次画 30 条，超出部分底部挂「继续加载（还剩 N 条）」，点一次再展开 30 条，直到列全。搜索过程中新结果到达仍是 1 秒合并刷新，不逐条重绘。
 - 搜索设置里的「每条书源最多 N 个结果」改成「封面候选每条书源最多 N 个」：这个上限现在只作用于封面换源，不再影响搜书和换源。
 - 实测书山接口：搜「我与未来有扇门」返回 722 行，命中 22 个镜像全部列出（顶点/101看书/爱下电子书/百度/思兔/台湾/速度谷/星星/有度/八零/穿越小说/小说狂人×2/错层/AU文学/笔趣阁78/看书网/奇书网/小说屋）；搜「韩城」返回 448 行，命中 162 条（含作者兜底）。
-- 版本号仍为 `0.16.0-fixed.6.8`，未升；未推 GitHub。
+- 版本号仍为 `0.16.0-fixed.6.8`，未升；本轮改动已并入 6.8 附件。
+
+### ⚡ 换源/搜书三处修复（12-08 第二轮）
+
+- **换源不再整源跳过书山**：`AsyncSourceSearch._prepareQueue` 在 content 模式会把 `summary.id == book.source_id` 的整个源从队列里删掉，书山的书点换源时第一个被踢的就是书山自己那十几个镜像。现在队列保留全部启用源，改为把 `current_book_url` 传下去，由 `LegadoSource` 在候选行上只剔除 `book_url` 与它完全相同的那一条（正在读的这本）。
+- **换源返回全部同名镜像**：`LegadoSource` 的 content 分支从 `bestExactTitle`（只留 1 条）改为 `sameTitleResults(..., #discovered)`，`AsyncSourceSearch` 逐行 emit 并保留 `author_mismatch` 标记。实测《韩城：我与未来有扇门》：接口 755 行、15 个同名镜像，15 个 `book_url` 互不相同，剔除正在读的那条后 14 条可选；改之前这里只有 1 条。
+- **sidecar 按需落盘**：原来每条命中都 `SearchCandidateContext:spill(candidate, true)` 强制写一个临时文件——书山一次 175 条命中就是 175 次 open/write/close，全压在结果返回前的同步路径上（FAT 上尤其慢）。改为 `spill(candidate, false)`：小 payload 直接内联在行里跨进程，只有超过 8KB（低内存机 1KB）才落盘；`hydrate` 本来就有「无 path 直接返回行数据」的分支，不用改。
+- **规范化结果缓存**：`BookIdentity.normalizeTitle/normalizeAuthor` 每次调用都要重跑全角折半角 + 繁转简 + 去标点，而聚合源里同一个书名会被反复折叠几十次。加两个有界缓存（上限 2048，超出整体重置，每次搜索入口 `clearNormalizeCache()` 清空），保证长会话不会无限长。实测 469 行 / 175 命中的排序耗时 **0.749 秒 → 0.250 秒**。
+- 验证：5 个改动文件语法通过；9 条命中规则用例全 PASS；22 条同名全保留、首屏 30 条 + 继续加载；sidecar 行为 10 项检查全 PASS。版本号仍为 `0.16.0-fixed.6.8`。
 
 ## [0.16.0-fixed.6.7] - 2026-12-02至12-07（小迭代合集：Kobo 段评配图崩溃 / 同名源站 / 节点更新）
 

@@ -2634,7 +2634,13 @@ function LegadoSource:search(source, keyword, page, options)
         candidate.toc_url = toc_value ~= "" and resolveRuleRequest(toc_value, response_url, response.request_base_url) or nil
         candidate.variables = copyTable(env.variables)
 
-        if tostring(candidate.title or "") ~= "" and tostring(candidate.book_url or "") ~= "" then
+        -- 换源：只跳过「正在读的这一条」（同一个 book_url），同一书源的其它
+        -- 镜像站照常产出——书山的书换源时，书山自己的 20 多个站点正是要看的。
+        local current_url = options.current_book_url
+        local is_current_book = options.search_mode == "content" and current_url ~= nil
+            and tostring(candidate.book_url or "") == tostring(current_url)
+        if not is_current_book
+                and tostring(candidate.title or "") ~= "" and tostring(candidate.book_url or "") ~= "" then
             results[#results + 1] = candidate
             -- Exact-title early exit only makes sense for same-title source
             -- switching, where one complete candidate is the whole answer.

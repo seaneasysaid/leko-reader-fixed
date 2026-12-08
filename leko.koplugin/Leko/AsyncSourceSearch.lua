@@ -351,6 +351,8 @@ local function executeSourceJob(job)
                 search_mode = job.mode,
                 search_title = job.book_title,
                 search_author = job.book_author,
+                -- 换源：正在读的那条自己不用再列一遍，但同源其它镜像要能出来。
+                current_book_url = job.current_book_url,
                 -- An exact normalized title scores 1000, the global search
                 -- ceiling. Once such a complete candidate has been parsed,
                 -- later rows cannot improve the selected result.
@@ -434,16 +436,20 @@ local function executeSourceJob(job)
                 }
             end
             if #payload.results > 0 then
-                -- Keep the full executable search context inside the source child.
-                -- The child writes it to a sidecar before exiting; the KOReader UI
-                -- process receives only a tiny row + sidecar path, so it never has
-                -- to decode and re-encode large variables/Cookie/runtime tables.
+                -- Spill only the contexts that are actually large.  Forcing a
+                -- sidecar for every hit (the old `spill(candidate, true)`) wrote
+                -- one temporary file per row on the critical path before any
+                -- result reached the list — 书山 answers a plain query with
+                -- 175 matches, so that is 175 open/write/close round trips on
+                -- FAT.  Small payloads stay inline on the row and cross the
+                -- process boundary as JSON; SearchCandidateContext:hydrate
+                -- already returns the row itself when there is no sidecar path.
                 local runtime = compactRuntime(source)
                 for _, candidate in ipairs(payload.results) do
                     candidate._source_runtime = runtime
-                    local _, spill_err = SearchCandidateContext:spill(candidate, true)
-                    if spill_err or not candidate._candidate_context_path then
-                        error("无法保存这条搜索结果：" .. tostring(spill_err or "临时数据未生成"))
+                    local _, spill_err = SearchCandidateContext:spill(candidate, false)
+                    if spill_err then
+                        error("无法保存这条搜索结果：" .. tostring(spill_err))
                     end
                 end
             end
@@ -720,11 +726,9 @@ function AsyncSourceSearch:_prepareQueue()
         if self.on_done then pcall(self.on_done, self.errors, self) end
         return
     end
-    local skipped_id = ""
-    if self.mode == "content" then
-        skipped_id = tostring(self.book.source_id or "")
-
-    end
+    -- 换源时不再整源跳过当前书源：书山的书点换源，书山自己那 20 多个镜像站
+    -- 恰恰是最该列出来的。真正要避开的只有「你正在读的这一条」，由
+    -- LegadoSource 按 current_book_url 逐行剔除（见下 job/options）。
     local records_path, records_err = Storage:getSourceCatalogRecordsPath()
     if not records_path then
         self:_addError("书源索引", records_err)
@@ -737,7 +741,6 @@ function AsyncSourceSearch:_prepareQueue()
     for _, summary in ipairs(summaries) do
         local eligible = summary.enabled ~= false and summary.searchable ~= false
             and summary.has_search_url == true
-            and tostring(summary.id or "") ~= skipped_id
             and (self.mode ~= "cover" or summary.cover_supported ~= false)
         if eligible then
             eligible_ids[#eligible_ids + 1] = summary.id
@@ -1028,6 +1031,8 @@ function AsyncSourceSearch:_requestEntry(entry)
         record_length = entry.record_length,
         book_title = self.book and self.book.title,
         book_author = self.book and self.book.author,
+        -- 换源时只排除「正在读的这一条」，同一书源的其它镜像站照常参与。
+        current_book_url = self.mode == "content" and self.book and self.book.book_url or nil,
         keyword = self.keyword ~= "" and self.keyword or tostring(self.book and self.book.title or ""),
         mode = self.mode,
         manual_priority = entry.manual_priority == true,

@@ -174,7 +174,7 @@ local function removePunctuation(value)
     return value
 end
 
-function BookIdentity:normalizeTitle(value)
+local function computeNormalizedTitle(value)
     value = foldForMatch(trim(value)):lower():gsub("　", " ")
     value = value:gsub("^%s*书名%s*[：:]?%s*", "")
     local author_pos = value:find("作者：", 1, true) or value:find("作者:", 1, true)
@@ -186,13 +186,7 @@ function BookIdentity:normalizeTitle(value)
     return removePunctuation(value)
 end
 
-function BookIdentity:sameTitle(left, right)
-    local a = self:normalizeTitle(left)
-    local b = self:normalizeTitle(right)
-    return a ~= "" and b ~= "" and a == b
-end
-
-function BookIdentity:normalizeAuthor(value)
+local function computeNormalizedAuthor(value)
     value = foldForMatch(trim(value)):lower():gsub("　", " ")
     value = value:gsub("^%s*作者%s*[：:]?%s*", "")
     value = value:gsub("^%s*author%s*[：:]?%s*", "")
@@ -200,6 +194,56 @@ function BookIdentity:normalizeAuthor(value)
     value = value:gsub("%s*[著着]%s*$", "")
     value = value:gsub("%s*作品%s*$", "")
     return removePunctuation(value)
+end
+
+-- normalizeTitle/normalizeAuthor are pure functions of their argument, and one
+-- aggregate search repeats the same values constantly: a query keyword is
+-- re-normalised once per candidate row, and 书山 returns one book across 20+
+-- mirror sites, so the same title is folded 20+ times.  Measured on a 469-row
+-- answer: 1583 normalise calls, only 323 distinct keys (80% redundant), and
+-- 0.749 s -> 0.309 s once memoised.  The cache is bounded so a long reading
+-- session cannot grow it without limit; search entry points clear it because
+-- each query brings a fresh title population.
+local NORMALIZE_CACHE_LIMIT = 2048
+local title_cache, title_cache_size = {}, 0
+local author_cache, author_cache_size = {}, 0
+
+function BookIdentity:clearNormalizeCache()
+    title_cache, title_cache_size = {}, 0
+    author_cache, author_cache_size = {}, 0
+    return true
+end
+
+function BookIdentity:normalizeTitle(value)
+    local key = tostring(value or "")
+    local cached = title_cache[key]
+    if cached ~= nil then return cached end
+    local normalized = computeNormalizedTitle(value)
+    if title_cache_size >= NORMALIZE_CACHE_LIMIT then
+        title_cache, title_cache_size = {}, 0
+    end
+    title_cache[key] = normalized
+    title_cache_size = title_cache_size + 1
+    return normalized
+end
+
+function BookIdentity:sameTitle(left, right)
+    local a = self:normalizeTitle(left)
+    local b = self:normalizeTitle(right)
+    return a ~= "" and b ~= "" and a == b
+end
+
+function BookIdentity:normalizeAuthor(value)
+    local key = tostring(value or "")
+    local cached = author_cache[key]
+    if cached ~= nil then return cached end
+    local normalized = computeNormalizedAuthor(value)
+    if author_cache_size >= NORMALIZE_CACHE_LIMIT then
+        author_cache, author_cache_size = {}, 0
+    end
+    author_cache[key] = normalized
+    author_cache_size = author_cache_size + 1
+    return normalized
 end
 
 function BookIdentity:authorDiffers(left, right)
@@ -268,6 +312,8 @@ end
 -- sorts by score then arrival order, and returns at most max_n entries as
 -- { item, score, kind } records.
 function BookIdentity:rankedSearchResults(results, keyword, max_n)
+    -- A new query brings a new title population; drop the previous batch.
+    self:clearNormalizeCache()
     max_n = tonumber(max_n) or 10
     -- Author voting: among rows whose title is an exact match for the keyword,
     -- the most common author is almost always the original book's author
@@ -336,6 +382,7 @@ end
 -- 用于书籍换源：与全局搜索一样把聚合源（书山）里同一本书的多个源站
 -- 全部列出来，按「标题精确 + 作者匹配」排序，真书/作者一致的行在前。
 function BookIdentity:sameTitleResults(results, wanted_title, wanted_author, max_n)
+    self:clearNormalizeCache()
     max_n = tonumber(max_n) or #(type(results) == "table" and results or {})
     local scored = {}
     local want_norm = self:normalizeTitle(wanted_title)
