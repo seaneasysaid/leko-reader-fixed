@@ -379,11 +379,13 @@ local function executeSourceJob(job)
                         payload.query_mismatch = true
                     end
                 else
-                    local limited = {}
-                    for index = 1, math.min(#found, inspect_limit) do
-                        limited[index] = found[index]
-                    end
                     if job.mode == "cover" then
+                        -- 封面换源仍受取源上限：封面候选要挂 sidecar，代价高，
+                        -- 且用户只要一个能用的封面，不需要把几十个镜像全列出来。
+                        local limited = {}
+                        for index = 1, math.min(#found, inspect_limit) do
+                            limited[index] = found[index]
+                        end
                         for _, item in ipairs(limited) do
                             if BookIdentity:sameTitle(job.book_title, item.title) then
                                 local candidate = compactResult(item, source, false)
@@ -393,12 +395,15 @@ local function executeSourceJob(job)
                             end
                         end
                     else
-                        -- 换源：逐条 emit 全部同名源站，不再只留一条 bestExactTitle。
-                        -- 聚合源（书山）把同一本书分散在几十个镜像站；同名行已由
-                        -- LegadoSource:search 的 sameTitleResults 排好序（标题精确+
-                        -- 作者匹配在前），这里逐行转候选。BookSourceView 的
-                        -- resultKey = source_id + book_url，多个镜像天然分行显示。
-                        for _, item in ipairs(limited) do
+                        -- 换源：emit 全部同名镜像，不受取源上限（用户设置里的
+                        -- "搜索结果上限"）截断。LegadoSource 的 content 分支已
+                        -- 在 2000 行扫描窗口内用 sameTitleResults 返回全部同名行
+                        -- （真书+作者匹配排前），这里逐行转候选，一个不丢。
+                        -- 列表性能由 BookSourceView 的「继续加载」分页兜底，
+                        -- 不在数据层砍结果。
+                        -- BookSourceView:resultKey = source_id + book_url，
+                        -- 同一书源多个镜像天然分行显示。
+                        for _, item in ipairs(found) do
                             if BookIdentity:sameTitle(job.book_title, item.title) then
                                 local candidate = compactResult(item, source, false)
                                 candidate.author_mismatch = BookIdentity:authorDiffers(job.book_author, item.author)

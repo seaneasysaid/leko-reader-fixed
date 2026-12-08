@@ -4,10 +4,14 @@ local UIManager = require("ui/uimanager")
 local SearchResultFormatter = require("Leko/SearchResultFormatter")
 local StreamingResultList = require("Leko/StreamingResultList")
 local SearchCandidateContext = require("Leko/SearchCandidateContext")
+local UI = require("Leko/UI")
 
 local BookSourceView = StreamingResultList:extend{
-    -- Current source row plus a bounded set of lightweight alternate candidates.
+    -- 换源显示全部同名镜像，数据层不截断；列表一次只画一页，
+    -- 超出的用底部「继续加载」按钮分批展开，护住 e-ink 的刷新成本。
     max_results = nil,
+    page_step = 30,
+    _page_size = 30,
     -- Alternate content sources are scarce and immediately actionable. Show
     -- every arrival instead of holding the second or later candidate behind
     -- the generic one-second list coalescer.
@@ -39,7 +43,9 @@ function BookSourceView:buildItems()
             dim = true,
         }
     end
-    for _, result in ipairs(self.results or {}) do
+    local visible = math.min(count, tonumber(self._page_size) or self.page_step or 30)
+    for index = 1, visible do
+        local result = self.results[index]
         local current = self:isCurrent(result)
         local formatted = SearchResultFormatter:bookItem(result, {
             mode = "content",
@@ -51,6 +57,13 @@ function BookSourceView:buildItems()
         formatted.bold = current
         formatted.dim = current
         items[#items + 1] = formatted
+    end
+    if count > visible then
+        items[#items + 1] = {
+            text = "继续加载（还剩 " .. tostring(count - visible) .. " 条）",
+            load_more = true,
+            separator = false,
+        }
     end
     if not self.searching and count == 0 then
         items[#items + 1] = { text = "没有找到可用的同名内容源", dim = true }
@@ -65,8 +78,20 @@ function BookSourceView:_installMenuCallbacks()
         if item.refresh_search then
             return menu:requestManualRefresh()
         end
+        if item.load_more then
+            return menu:_loadMoreResults()
+        end
         return select(menu, item)
     end
+end
+
+function BookSourceView:_loadMoreResults()
+    return UI.defer(self, "load_more_results", function()
+        if self._disposed then return end
+        local page_step = math.max(1, tonumber(self.page_step) or 30)
+        self._page_size = (tonumber(self._page_size) or page_step) + page_step
+        self:refreshItems()
+    end)
 end
 
 function BookSourceView:_sortResultsIfNeeded()
