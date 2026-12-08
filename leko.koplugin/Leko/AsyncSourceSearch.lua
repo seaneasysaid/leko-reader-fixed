@@ -291,6 +291,33 @@ local function resultKey(result)
     return tostring(result and result.source_id or "") .. "\n" .. tostring(result and result.book_url or "")
 end
 
+-- 结果载荷预算：SubprocessPayload 的硬上限是 2 MiB，这里留 300 KiB 余量给
+-- 外层信封与 health/runtime 字段，估算超了就从尾部丢弃，绝不让整源结果消失。
+local RESULT_BYTES_BUDGET = 1700 * 1024
+
+local function estimateResultBytes(row)
+    local total = 96
+    for _, key in ipairs({ "title", "author", "intro", "book_url", "toc_url", "cover",
+            "origin", "source_name", "source_id", "_search_base_url" }) do
+        local value = row[key]
+        if type(value) == "string" then total = total + #value end
+    end
+    if type(row.variables) == "table" then total = total + 160 end
+    return total
+end
+
+local function trimOversizedResults(results)
+    local total = 0
+    for _, row in ipairs(results) do total = total + estimateResultBytes(row) end
+    local dropped = 0
+    while total > RESULT_BYTES_BUDGET and #results > 1 do
+        local row = table.remove(results)
+        total = total - estimateResultBytes(row)
+        dropped = dropped + 1
+    end
+    return #results, dropped
+end
+
 local function closeResultPipe(worker)
     if not worker then return nil end
     local raw
@@ -436,6 +463,17 @@ local function executeSourceJob(job)
                 }
             end
             if #payload.results > 0 then
+                -- 运行时状态（cookies/variables/login_info）整源只有一份。以前每行
+                -- 都挂一遍再各自序列化过 IPC：书山宽关键词（“都市”“重生”）能在
+                -- 2000 行窗口里命中上千条，每行 1.4 KiB 运行时换来的载荷是十几 MB，
+                -- 直接撞穿 2 MiB 上限、整个书源的结果作废。现在随 payload 只传一份，
+                -- 父进程收到后给每行挂同一个表引用（不复制内存）。
+                payload.runtime = compactRuntime(source)
+                local _, dropped = trimOversizedResults(payload.results)
+                if dropped > 0 then
+                    payload.truncated = true
+                    payload.total_results = #payload.results + dropped
+                end
                 -- Spill only the contexts that are actually large.  Forcing a
                 -- sidecar for every hit (the old `spill(candidate, true)`) wrote
                 -- one temporary file per row on the critical path before any
@@ -444,9 +482,7 @@ local function executeSourceJob(job)
                 -- FAT.  Small payloads stay inline on the row and cross the
                 -- process boundary as JSON; SearchCandidateContext:hydrate
                 -- already returns the row itself when there is no sidecar path.
-                local runtime = compactRuntime(source)
                 for _, candidate in ipairs(payload.results) do
-                    candidate._source_runtime = runtime
                     local _, spill_err = SearchCandidateContext:spill(candidate, false)
                     if spill_err then
                         error("无法保存这条搜索结果：" .. tostring(spill_err))
@@ -850,6 +886,15 @@ function AsyncSourceSearch:_processSourceResult(entry, payload)
     end
     if payload.error then self:_addError(entry and entry.name, payload.error) end
     local direct = type(payload.results) == "table" and payload.results or {}
+    -- 运行时（cookies/variables/login_info）整源只随载荷传了一份，这里挂回每一行；
+    -- 所有行共用同一个表引用，既省内存又让 IPC 载荷不再按行膨胀。
+    if type(payload.runtime) == "table" then
+        for _, row in ipairs(direct) do
+            if type(row) == "table" and row._source_runtime == nil then
+                row._source_runtime = payload.runtime
+            end
+        end
+    end
     local emitted = self:_emit(direct, entry)
     -- Do not cache preemption, cancellation or a pending retry.  A completed
     -- source is remembered only after its subprocess produced a real terminal

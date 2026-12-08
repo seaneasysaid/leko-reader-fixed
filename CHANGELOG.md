@@ -55,6 +55,19 @@
 - **规范化结果缓存**：`BookIdentity.normalizeTitle/normalizeAuthor` 每次调用都要重跑全角折半角 + 繁转简 + 去标点，而聚合源里同一个书名会被反复折叠几十次。加两个有界缓存（上限 2048，超出整体重置，每次搜索入口 `clearNormalizeCache()` 清空），保证长会话不会无限长。实测 469 行 / 175 命中的排序耗时 **0.749 秒 → 0.250 秒**。
 - 验证：5 个改动文件语法通过；9 条命中规则用例全 PASS；22 条同名全保留、首屏 30 条 + 继续加载；sidecar 行为 10 项检查全 PASS。版本号仍为 `0.16.0-fixed.6.8`。
 
+### 🧯 宽词结果不再整源写失败（12-08 第三轮）
+
+- 问题：每行结果都挂一份 `_source_runtime`（约 1.4KB），子进程把整包结果编码后送父进程时受 2MB 上限硬卡。「都市」「重生」这类宽词在书山上一行几千条命中，编码后能到 3.6–16MB，`SubprocessPayload` 直接报错，界面上就是「这个书源什么都没返回」。
+- 改法：运行时数据不再按行携带，`executeSourceJob` 只放一份 `payload.runtime`（`compactRuntime(source)`）；父进程 `_processSourceResult` 收到后给每行挂**同一个表引用**，不复制内存，`_source_runtime` 的既有读取方（封面抓取 / 换源 / 候选上下文）都不用改。
+- 兜底：另加 `RESULT_BYTES_BUDGET`（1.66MB）估算 + `trimOversizedResults()`，超预算从尾部丢行并置 `truncated / total_results`；正常路径触发不到。
+- 实测：每行 2076 → **657 字节**；2000 行（全量扫描上限）**4.2MB → 1.25MB**。
+
+### 🎯 「正在读的这条」按书的身份判定，不按整串 URL（12-08 第三轮）
+
+- 问题：换源剔除当前书时比的是 `book_url` 整串。书山的 `data:detailsUrl;base64,...` 里带渲染用的 `tab`（空 ↔ `novel`）和站点名，详情页补一次 `book_id` 或站点改个名，整串就对不上，正在读的那本会作为普通候选再出现一次、且不带「当前」标记。
+- 改法：`LegadoSource` 新增 `detailsDescriptor() / bookUrlIdentity()`，把 base64 内的 JSON 解出来按 `sing + 站点名` 判定「同一本的同一镜像」；解不开则退回整串比对，不会因为解码失败把当前书踢错。
+- 验证：`tab` 从空变 `novel` 仍判同一条、换站点判不同、非 detailsUrl 与空 URL 返 nil；既有 9 条命中规则用例、22 条全保留 + 分页、sidecar 10 项检查全部回归通过。版本号仍为 `0.16.0-fixed.6.8`。
+
 ## [0.16.0-fixed.6.7] - 2026-12-02至12-07（小迭代合集：Kobo 段评配图崩溃 / 同名源站 / 节点更新）
 
 > 6.7 在 Kobo（KOReader v2026.07.2 / FW 4.38.23697 / 1264×1680）上点开带配图的段评直接崩掉 KOReader。

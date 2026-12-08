@@ -25,6 +25,31 @@ local LegadoSource = {
     max_content_seconds = 5 * 60,
 }
 
+-- 书山这类原生源把详情标识塞进 book_url：
+--   data:detailsUrl;base64,<base64(JSON)>,{"type":"susan"}
+-- JSON 里是 {source=底层站点名, sing=书名哈希, tab, book_id}，sing 才是书的本体
+-- 身份，站点名区分镜像站。换源时要判断「这一条就是我正在读的那本」：整串 URL
+-- 比对会被站点名改字、tab 从空变 novel、book_id 后补这类小变动打崩，表现是
+-- 正在读的这条又作为普通候选出现一次。这里解出 (sing, 站点名) 做稳定身份。
+local function detailsDescriptor(url)
+    local encoded = tostring(url or ""):match("^data:[Dd]etailsUrl;base64,([^,]+)")
+    if not encoded then return nil end
+    local ok, raw = pcall(DataUri.base64Decode, encoded)
+    if not ok or type(raw) ~= "string" or raw == "" then return nil end
+    local decoded_ok, descriptor = pcall(rapidjson.decode, raw)
+    if not decoded_ok or type(descriptor) ~= "table" then return nil end
+    return descriptor
+end
+
+-- sing + 站点名：同一本书的同一镜像站算同一条；换站点或换书都不算。
+local function bookUrlIdentity(url)
+    local descriptor = detailsDescriptor(url)
+    if not descriptor then return nil end
+    local sing = descriptor.sing or descriptor.bookid or descriptor.book_id
+    if sing == nil or tostring(sing) == "" then return nil end
+    return tostring(sing) .. "|" .. tostring(descriptor.source or "")
+end
+
 local function isRuleNode(value)
     return type(RuleEngine.isNode) == "function" and RuleEngine:isNode(value) or false
 end
@@ -2570,6 +2595,10 @@ function LegadoSource:search(source, keyword, page, options)
             end
         end
     end
+    local current_identity = nil
+    if options.search_mode == "content" and options.current_book_url ~= nil then
+        current_identity = bookUrlIdentity(options.current_book_url)
+    end
     for _, node in ipairs(nodes) do
         -- SearchBook is mutable while rules are evaluated.  Real Legado rules
         -- commonly populate kind/wordCount/lastChapter first and reference
@@ -2634,11 +2663,19 @@ function LegadoSource:search(source, keyword, page, options)
         candidate.toc_url = toc_value ~= "" and resolveRuleRequest(toc_value, response_url, response.request_base_url) or nil
         candidate.variables = copyTable(env.variables)
 
-        -- 换源：只跳过「正在读的这一条」（同一个 book_url），同一书源的其它
-        -- 镜像站照常产出——书山的书换源时，书山自己的 20 多个站点正是要看的。
+        -- 换源：只跳过「正在读的这一条」，同一书源的其它镜像站照常产出——书山
+        -- 的书换源时，书山自己的 20 多个站点正是要看的。身份按 (sing, 站点名)
+        -- 比，URL 整串比对只作兜底：站点改名或 tab 变动时整串就不相等了。
         local current_url = options.current_book_url
-        local is_current_book = options.search_mode == "content" and current_url ~= nil
-            and tostring(candidate.book_url or "") == tostring(current_url)
+        local is_current_book = false
+        if options.search_mode == "content" and current_url ~= nil then
+            if tostring(candidate.book_url or "") == tostring(current_url) then
+                is_current_book = true
+            elseif current_identity ~= nil then
+                local candidate_identity = bookUrlIdentity(candidate.book_url)
+                is_current_book = candidate_identity ~= nil and candidate_identity == current_identity
+            end
+        end
         if not is_current_book
                 and tostring(candidate.title or "") ~= "" and tostring(candidate.book_url or "") ~= "" then
             results[#results + 1] = candidate
