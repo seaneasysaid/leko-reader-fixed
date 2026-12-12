@@ -181,12 +181,18 @@ end
 --- Release XText attached to layout pieces (layout cache eviction / cleanup).
 function Paginator.freeTextPieces(pieces)
     if not pieces then return end
-    for _, piece in ipairs(pieces) do
+    local function free_one(piece)
         if piece.xtext then
             freeXText(piece.xtext)
             piece.xtext = nil
         end
         piece.lines = nil
+    end
+    for _, piece in ipairs(pieces) do
+        free_one(piece)
+        -- 作者行徽章是挂在 piece 上的独立 XText（pages.lua 的 badge_piece），
+        -- 不递归释放的话排版缓存淘汰时它那份 XText 会留着不放。
+        if piece.badge_piece then free_one(piece.badge_piece) end
     end
 end
 

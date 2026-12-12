@@ -139,6 +139,16 @@ local function trimText(s)
     return s:sub(start, finish)
 end
 
+--- 作者行徽章字符：取名字的第一个字符（中文取整个字，英文首字母大写）。
+--- 只用于一级作者行名字前的方框；拿不到名字时给占位字，保证框里永远有东西。
+local function firstChar(s)
+    s = trimText(tostring(s or ""))
+    if type(s) ~= "string" or s == "" then return "匿" end
+    local first = util.splitToChars(s)[1] or "匿"
+    if #first == 1 and first:match("%a") then return first:upper() end
+    return first
+end
+
 --- Quote rendering: first paragraph only (with an ellipsis when more
 --- paragraphs follow), truncated to 50 runes, wrapped in 「」.
 local function buildQuoteText(quote)
@@ -200,10 +210,14 @@ function ContentBuilder.build(items, opts)
                 spacing_after = 0.54,
             }
         end
-        -- 一级作者行用中点（与点赞数前的分隔点同一个字符）：`· 张三 · ♥ 2`。
-        -- fanqie 原版 content_builder.lua 同款：`▸` 三角只留给「展开 N 条回复」，
-        -- 两者同符号会让读者分不清哪行是作者、哪行是可点开关。
-        local meta = "· " .. tostring(item.author or "匿名")
+        -- 一级作者行：名字前的中点在改版里换成「首字方框徽章」（由 pages.lua
+        -- 绘制），名字本身不再带前缀点；名字后的 `· ♥ N`、二级回复的 `↳`、
+        -- 展开入口的 `▸` 都不动。徽章只贴在 variant="meta" 的一级作者行上。
+        -- 空名字 / 纯空白名统一回落到「匿名」：书山偶尔给空 user_name，
+        -- 不兜底会出现「作者行空白 + 框里一个匿」的怪样子。
+        local author = trimText(tostring(item.author or ""))
+        if author == "" then author = "匿名" end
+        local meta = author
         local likes = tonumber(item.likes_count) or 0
         if likes > 0 then
             meta = meta .. " · ♥ " .. tostring(likes)
@@ -213,6 +227,11 @@ function ContentBuilder.build(items, opts)
             kind = "paragraph",
             variant = "meta",
             text = meta,
+            badge = firstChar(author),
+            -- 框和框里的首字都用正文同色（纯黑），不走作者行的浅灰：
+            -- 浅灰框在小尺寸墨水屏上像水印，而且中文字形细，浅了直接糊掉。
+            badge_fg = fg(0),
+            badge_frame_fg = fg(0),
             fg = fg(5),
             spacing_after = 0.18,
         }

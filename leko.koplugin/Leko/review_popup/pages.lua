@@ -41,6 +41,39 @@ local PIECE_CACHE_MAX = 200
 local LAYOUT_CACHE_MAX = 6
 local IMG_CACHE_MAX = 12
 
+-- 作者行「伪头像框」（一级评论名字前的首字方框）参数，全部照番茄插件的
+-- 实测档位搬过来：2px 框线、5px 外圆角、首字字号 = 框高 × 0.62。
+local BADGE_BORDER = 2
+local BADGE_RADIUS = 5
+local BADGE_TEXT_RATIO = 0.62
+-- 小框（<15px）退回 1px：2px 会把白芯压得比字形行高还矮，汉字底横/竖钩
+-- 会被裁掉（正文 8~11 号时就会触发）。排版和绘制必须共用这个判断。
+local function badgeBorderFor(box)
+    return box < 15 and 1 or BADGE_BORDER
+end
+
+--- 圆角实心块：逐行画水平段，相邻行的段首尾重叠，圆角绝对闭合。
+--- 描边法在 ~11px 小框上会出现斜对角断口，墨水屏上看着就是断的；实心块没有。
+--- 框 = 深色实心块挖白色内芯（见 renderPage）。
+local function paintFilledRoundRect(bb, x, y, w, h, radius, color)
+    if w < 1 or h < 1 then return end
+    local r = math.max(0, math.min(radius, math.floor(math.min(w, h) / 2)))
+    for yy = 0, h - 1 do
+        local inset
+        if yy < r then
+            inset = r - yy
+        elseif yy >= h - r then
+            inset = yy - (h - r - 1)
+        else
+            inset = 0
+        end
+        local ww = w - 2 * inset
+        if ww > 0 then
+            bb:paintRect(x + inset, y + yy, ww, 1, color)
+        end
+    end
+end
+
 local PieceItem = CacheItem:extend{}
 function PieceItem:onFree()
     if self.bb and self.bb.free then self.bb:free() end
@@ -303,20 +336,75 @@ function PageRenderer:paginate()
     local boundaries = {}
     local y = 0
 
-    local function addTextPiece(variant, text, fg, width, x, keep_next)
+    local function addTextPiece(variant, text, fg, width, x, keep_next,
+                                badge, badge_frame_fg, badge_fg)
         local face = FaceFactory:getFace(self.doc_font_name, base_size, variant,
             self.doc_weight, self.doc_font_index)
         if not face then return false end
+        local badge_piece, badge_box, badge_gap, badge_x = nil, 0, 0, x
+        if badge then
+            -- 框高 = 作者行字号的 1.6 倍，框宽 = 框高（正方形）；文字起点右移
+            -- 一个框宽 + 小间隙，正文宽度同步收窄，长名字不会被挤出换行。
+            badge_box = math.max(10, math.floor(face.size * 1.6 + 0.5))
+            badge_gap = math.max(3, math.floor(badge_box * 0.3 + 0.5))
+            -- 首字字号跟框走：目标 = 框高 × 0.62。getFace 内部还会按 variant
+            -- （meta = 0.86）再缩一次，这里先除回去，否则 0.62 会被二次缩成 0.53。
+            local badge_ratio = FaceFactory.VARIANTS[variant] or 1.0
+            local badge_size = math.max(8,
+                math.floor(badge_box * BADGE_TEXT_RATIO / badge_ratio + 0.5))
+            local badge_face = FaceFactory:getFace(self.doc_font_name,
+                badge_size, variant, self.doc_weight, self.doc_font_index) or face
+            local border = badgeBorderFor(badge_box)
+            local inner = math.max(4, badge_box - 2 * border)
+            -- 被贴进白芯的是**整张位图**，高 = line_h + extra，其中
+            -- extra = face_height - line_h 是字体 ascent+descent 超出 1.2 行高
+            -- 的部分。CJK 字体（思源黑 / 宋体这类）常有 2~8px，字号越大越多。
+            -- 所以判据必须是 line_h + extra：只判 line_h 等于没判 —— 1.2×size
+            -- 本来就几乎总小于白芯（1.6×size 减两倍框线），循环第一次就 break，
+            -- 那个「逐级试小一号」是空转的。
+            local b_line_h, b_extra, b_baseline
+            for _ = 1, 6 do
+                b_line_h, b_extra, b_baseline = Paginator.textPieceMetrics(badge_face)
+                if b_line_h + b_extra <= inner or badge_face.size <= 8 then break end
+                badge_size = math.max(8, badge_face.size - 1)
+                badge_face = FaceFactory:getFace(self.doc_font_name,
+                    math.max(8, math.floor(badge_size / badge_ratio + 0.5)),
+                    variant, self.doc_weight, self.doc_font_index) or badge_face
+            end
+            local bpag = Paginator.paginateText(badge, badge_face, math.max(inner, 8) * 2)
+            local b_w = math.max(1, math.floor(
+                ((bpag.lines[1] and bpag.lines[1].width) or inner) + 0.5))
+            badge_piece = {
+                kind = "text", variant = variant, text = badge,
+                fg = badge_fg or fg, face = badge_face,
+                width = math.max(b_w + 2, inner), x = 0, y = 0,
+                n_lines = 1, line_h = b_line_h,
+                piece_h = b_line_h + b_extra,
+                baseline = b_baseline,
+                xtext = bpag.xtext, lines = bpag.lines,
+                badge_text_w = b_w,
+                frame_fg = badge_frame_fg or fg,
+            }
+            width = width - badge_box - badge_gap
+            if width < 10 then width = 10 end
+            x = x + badge_box + badge_gap
+        end
         local line_h, extra, baseline = Paginator.textPieceMetrics(face)
         local paginated = Paginator.paginateText(text, face, width)
         local n_lines = paginated.n_lines
         local piece_h = n_lines * line_h + extra
+        -- 头像框比文字行高时，行高至少让出框高 + 2px，避免压住下一条评论。
+        if badge_piece and piece_h < badge_box + 2 then
+            piece_h = badge_box + 2
+        end
         local piece_y = y
         pieces[#pieces + 1] = {
             kind = "text", variant = variant, text = text, fg = fg,
             face = face, width = width, x = x, y = piece_y,
             n_lines = n_lines, line_h = line_h, piece_h = piece_h,
             baseline = baseline, xtext = paginated.xtext, lines = paginated.lines,
+            badge_piece = badge_piece, badge_box = badge_box,
+            badge_x = badge_x,
         }
         if keep_next and n_lines >= 1 then
             boundaries[#boundaries + 1] = {
@@ -365,7 +453,8 @@ function PageRenderer:paginate()
             if block_w < 10 then block_w = 10 end
             local before = #pieces
             addTextPiece(block.variant, block.text, block.fg, block_w, indent,
-                block.variant == "meta" or block.variant == "reply_meta")
+                block.variant == "meta" or block.variant == "reply_meta",
+                block.badge, block.badge_frame_fg, block.badge_fg)
             -- 展开/收起/继续加载行的点击命中靠这两个字段；原版同款赋值。
             if #pieces > before then
                 local piece = pieces[#pieces]
@@ -791,9 +880,77 @@ function PageRenderer:renderPage(page_idx, page_starts)
         else
             local r = Paginator.pieceVisibleRange(piece, p0, p1)
             if r and piece.kind == "text" then
+                -- 单行作者行被徽章撑高后，文字要跟着框一起垂直居中，所以
+                -- text_dy 必须在块外也可见（普通文本块恒为 0）。
+                local text_dy = 0
+                -- 作者行徽章：只在首行所在页画框 + 首字，位于文字左侧。
+                local badge = piece.badge_piece
+                if badge and r.k0 == 0 then
+                    local box = piece.badge_box
+                    local bx = piece.badge_x or 0
+                    -- 单行作者行：piece_h 被撑到 box + 2，文字和框都在这个高度里
+                    -- 垂直居中，两者才同心（否则名字贴在框顶、框往下吊一截）。
+                    -- 名字换行成多行时不撑高，框贴第一行顶部，跟番茄原始观感一致。
+                    local single = (piece.n_lines == 1)
+                    local by = piece.y
+                    if single and piece.piece_h and piece.piece_h > box then
+                        by = piece.y + math.floor((piece.piece_h - box) / 2)
+                    end
+                    -- 必须整框落在本页内才画：半截框在墨水屏上比不画更像出错。
+                    -- 分页阶段 piece_h 已含框高 + 2px 且有 keep_next，正常情况下
+                    -- 走不到这个分支；只有极端小视口才会被裁，那时宁可整框不画。
+                    if by >= p0 and by + box <= p1 then
+                        -- 先把首字位图取出来，拿不到就整块徽章不画。
+                        -- 顺序很关键：如果先画框再贴字，一旦布局缓存已被释放
+                        -- （badge_piece.xtext 被 freeTextPieces 清空），
+                        -- _getPieceTextBB 返回 nil，画面上就只剩一个白芯空框。
+                        -- 而同一时刻主文字也取不到位图（renderTextPiece 首行就
+                        -- 因 xtext 为 nil 返回），结果是「整条评论消失 + 一个空框」，
+                        -- 比干脆不画更像故障。宁可框和字一起不出现。
+                        local badge_bb = self:_getPieceTextBB(badge)
+                        if badge_bb then
+                            -- 框真的画出来了，文字才跟着它一起垂直居中；框没画的
+                            -- 情况保持文字原位，不要凭空下移一截。
+                            if single and piece.piece_h and piece.piece_h > box then
+                                text_dy = math.floor((piece.piece_h - piece.line_h) / 2)
+                            end
+                            local frame_fg = badge.frame_fg or piece.fg
+                            -- 先铺满框色，再向内挖白芯，得到实心框线；
+                            -- 外框 5px 圆角、内芯 3px 圆角，2px 实心环比 1px 描边
+                            -- 更能扛住小尺寸像素栅格。框线宽度与排版阶段共用
+                            -- badgeBorderFor，避免两边算得不一样。
+                            local border = badgeBorderFor(box)
+                            local radius = math.min(BADGE_RADIUS,
+                                math.max(0, math.floor(box / 2) - 1))
+                            paintFilledRoundRect(bb, bx, by - p0, box, box, radius, frame_fg)
+                            paintFilledRoundRect(bb, bx + border, by - p0 + border,
+                                box - 2 * border, box - 2 * border,
+                                math.max(0, radius - border), Blitbuffer.COLOR_WHITE)
+                            local inner_w = math.max(1, box - 2 * border)
+                            local inner_h = math.max(1, box - 2 * border)
+                            local gw = math.min(inner_w,
+                                math.max(1, math.floor(badge.badge_text_w or inner_w)))
+                            local bb_h = badge_bb:getHeight()
+                            local gh = math.min(inner_h, bb_h)
+                            -- 位图高 = line_h + extra，仍可能比白芯高（extra 是字体
+                            -- ascent+descent 超出 1.2 行高的部分）。取**最下面那一条**
+                            -- 而不是中间：位图顶部是 ascent 留白，从顶部切走的是空白。
+                            local src_y = math.max(0, bb_h - gh)
+                            local gx = bx + border + math.floor((inner_w - gw) / 2)
+                            -- 落位用 floor 居中：不溢出时 gh < inner_h，正常居中；
+                            -- 溢出时 gh 已被 min() 压成 inner_h，分子为 0，天然贴底。
+                            -- 一个式子兼顾两种情形，不需要「裁了才底对齐」的三元判断。
+                            local gy = by - p0 + border + math.floor((inner_h - gh) / 2)
+                            bb:blitFrom(badge_bb, gx, gy, 0, src_y, gw, gh)
+                        end
+                    end
+                end
                 local text_bb = self:_getPieceTextBB(piece)
                 if text_bb then
-                    bb:blitFrom(text_bb, piece.x, r.dest_y, 0, r.src_y, piece.width, r.src_h)
+                    -- text_dy：单行作者行被徽章撑高后，名字跟着框一起垂直居中。
+                    -- 位图本身按 line_h 的 baseline 画字、底部是空白，所以整体
+                    -- 下移不会裁到字形（piece_h >= line_h 时才有非零值）。
+                    bb:blitFrom(text_bb, piece.x, r.dest_y + text_dy, 0, r.src_y, piece.width, r.src_h)
                 else
                     logger.warn("thought popup text render failed:",
                         "y=", piece.y, "n_lines=", piece.n_lines,
